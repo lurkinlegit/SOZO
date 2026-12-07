@@ -25,6 +25,9 @@
 #include "config.h"
 #include "mcp3208.h"
 #include "tca6408.h"
+#include "mode_select.h"
+#include "uplink.h"
+#include <stdarg.h>
 
 // ----------------------------------------------------------------------------
 //  Data model (shared with the upload code in part 2)
@@ -299,20 +302,41 @@ static void printTable() {
   Serial.println(io.doOk ? "" : "  [DISABLED]");
 }
 
-static void printJson() {
-  Serial.printf("{\"up\":%lu,\"ts\":\"%s\",\"ai\":[", (unsigned long)io.uptimeMs, io.timestamp);
+// Append formatted text to buf at offset o (never overruns)
+static void jadd(char* buf, size_t len, size_t& o, const char* fmt, ...) {
+  if (o >= len) return;
+  va_list ap;
+  va_start(ap, fmt);
+  int w = vsnprintf(buf + o, len - o, fmt, ap);
+  va_end(ap);
+  if (w > 0) o = (o + w < len) ? o + w : len - 1;
+}
+
+// Shared by the serial "json" report and the MQTT telemetry message.
+size_t buildTelemetryJson(char* buf, size_t len, uint32_t seq, const char* link, const char* ts) {
+  size_t o = 0;
+  if (!ts) ts = io.timestamp;                       // RTC fallback ("" if no RTC)
+  jadd(buf, len, o, "{\"seq\":%lu,\"ts\":\"%s\",\"up\":%lu,\"link\":\"%s\",\"ai\":[",
+       (unsigned long)seq, ts, (unsigned long)(millis() / 1000), link);
   for (uint8_t i = 0; i < 8; i++) {
     const AiReading& r = io.ai[i];
-    Serial.printf("%s{\"ch\":%u,\"raw\":%u,\"v\":%.3f,\"ma\":%.2f,\"val\":%.2f,\"st\":\"%s\"}",
-                  i ? "," : "", i + 1, r.raw, r.volts, r.mA, r.value, aiStatusStr(r.status));
+    jadd(buf, len, o, "%s{\"ch\":%u,\"raw\":%u,\"v\":%.3f,\"ma\":%.2f,\"val\":%.2f,\"st\":\"%s\"}",
+         i ? "," : "", i + 1, r.raw, r.volts, r.mA, r.value, aiStatusStr(r.status));
   }
-  Serial.print(F("],\"di\":["));
-  for (uint8_t i = 0; i < 8; i++) Serial.printf("%s%u", i ? "," : "", io.di[i] ? 1 : 0);
-  Serial.print(F("],\"dic\":["));
-  for (uint8_t i = 0; i < 8; i++) Serial.printf("%s%lu", i ? "," : "", (unsigned long)io.diCount[i]);
-  Serial.print(F("],\"do\":["));
-  for (uint8_t i = 0; i < 8; i++) Serial.printf("%s%u", i ? "," : "", io.doState[i] ? 1 : 0);
-  Serial.println(F("]}"));
+  jadd(buf, len, o, "],\"di\":[");
+  for (uint8_t i = 0; i < 8; i++) jadd(buf, len, o, "%s%u", i ? "," : "", io.di[i] ? 1 : 0);
+  jadd(buf, len, o, "],\"dic\":[");
+  for (uint8_t i = 0; i < 8; i++) jadd(buf, len, o, "%s%lu", i ? "," : "", (unsigned long)io.diCount[i]);
+  jadd(buf, len, o, "],\"do\":[");
+  for (uint8_t i = 0; i < 8; i++) jadd(buf, len, o, "%s%u", i ? "," : "", io.doState[i] ? 1 : 0);
+  jadd(buf, len, o, "]}");
+  return o;
+}
+
+static void printJson() {
+  static char buf[1024];
+  buildTelemetryJson(buf, sizeof(buf), 0, "serial", nullptr);
+  Serial.println(buf);
 }
 
 static void serviceReport() {
@@ -342,7 +366,11 @@ static void printHelp() {
     "  reset                 clear DI pulse counters\n"
     "  scan                  I2C bus scan\n"
     "  time                  read RTC\n"
-    "  settime YYYY-MM-DD HH:MM:SS"));
+    "  settime YYYY-MM-DD HH:MM:SS\n"
+    "  mode                  show link mode\n"
+    "  mode <eth|wifi|gsm>   set link mode (same as BOOT button, restarts)\n"
+    "  mqtt                  show link / MQTT status\n"
+    "  at <command>          send an AT command to the GSM modem (GSM mode)"));
 }
 
 static void handleCommand(char* line) {
@@ -367,30 +395,42 @@ static void handleCommand(char* line) {
     if (rtcSet(Y, M, D, h, m, s)) { io.rtcOk = true; Serial.println(F("OK time set")); }
     else Serial.println(F("ERR bad value or RTC not found"));
   }
+  else if (!strcmp(line, "mqtt")) uplinkPrintStatus();
+  else if (!strncmp(line, "at ", 3)) uplinkModemCmd(line + 3);
+  else if (!strcmp(line, "mode")) Serial.printf("link mode = %s\n", linkModeName(modeSelectGet()));
+  else if (!strncmp(line, "mode ", 5)) {
+    for (char* c = line + 5; *c; c++) *c = (char)tolower((unsigned char)*c);
+    LinkMode lm;
+    if (linkModeFromString(line + 5, lm)) modeSelectSet(lm);
+    else Serial.println(F("ERR use: mode eth | mode wifi | mode gsm"));
+  }
   else if (line[0]) Serial.println(F("ERR unknown command, type 'help'"));
 }
 
 static void serviceSerial() {
-  static char buf[48];
+  static char buf[128];
   static uint8_t len = 0;
-  while (Serial.available()) {
+  static bool inFirstWord = true;          // only the command word is lowercased,
+  while (Serial.available()) {             // arguments (AT commands, APN) keep case
     char c = (char)Serial.read();
     if (c == '\r') continue;
-    if (c == '\n') { buf[len] = 0; handleCommand(buf); len = 0; }
-    else if (len < sizeof(buf) - 1) buf[len++] = (char)tolower((unsigned char)c);
+    if (c == '\n') { buf[len] = 0; handleCommand(buf); len = 0; inFirstWord = true; continue; }
+    if (c == ' ') inFirstWord = false;
+    if (len < sizeof(buf) - 1) buf[len++] = inFirstWord ? (char)tolower((unsigned char)c) : c;
   }
 }
 
 // ----------------------------------------------------------------------------
-//  Heartbeat LED
+//  Link mode change (TEST BUILD: LED1/LED2 now show the link mode, see
+//  mode_select.h). Stage 2 will restart networking on the new link here.
 // ----------------------------------------------------------------------------
-static void serviceLed() {
-  static uint32_t last = 0;
-  static bool on = false;
-  uint32_t now = millis();
-  bool fault = !io.diOk || expanderConflict;
-  uint32_t period = fault ? 150 : 500;          // fast blink = hardware fault
-  if (now - last >= period) { last = now; on = !on; digitalWrite(PIN_LED1, on); }
+static void onLinkModeChanged(LinkMode m) {
+  // Simplest clean switch: the mode is already saved, so restart and let
+  // uplinkBegin() start only the newly selected link.
+  Serial.printf("[MODE] switching to %s - restarting...\n", linkModeName(m));
+  Serial.flush();
+  delay(200);
+  ESP.restart();
 }
 
 // ----------------------------------------------------------------------------
@@ -463,7 +503,7 @@ static void setupAdc() {
 void setup() {
   Serial.begin(SERIAL_BAUD);
   delay(300);
-  Serial.println(F("\n\n=== Mach-Logic-Pro 1.0 | I/O acquisition | part 1 ==="));
+  Serial.println(F("\n\n=== Mach-Logic-Pro 1.0 | I/O + MQTT uplink | stage 2 dev ==="));
 
   pinMode(PIN_LED1, OUTPUT);
   pinMode(PIN_LED2, OUTPUT);
@@ -478,6 +518,9 @@ void setup() {
 
   io.rtcOk = i2cPresent(RTC_ADDR) && rtcRead(io.timestamp);
   Serial.printf("[RTC] DS3231 : %s %s\n", io.rtcOk ? "OK" : "not found", io.rtcOk ? io.timestamp : "");
+
+  modeSelectBegin(onLinkModeChanged);
+  uplinkBegin(modeSelectGet());
 
   serviceDigitalInputs(true);
   Serial.println(F("Type 'help' for commands.\n"));
@@ -494,7 +537,6 @@ void loop() {
   serviceAnalogInputs();
   serviceReport();
   serviceSerial();
-  serviceLed();
-
-  digitalWrite(PIN_LED2, diStable != 0);   // LED2 = any DI active
+  modeSelectService();                     // BOOT button + mode LEDs
+  uplinkService();                         // MQTT telemetry
 }
