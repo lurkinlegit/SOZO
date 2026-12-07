@@ -1,0 +1,500 @@
+// =============================================================================
+//  Mach-Logic-Pro 1.0  -  I/O acquisition firmware (Part 1)
+//  ESP32-S3-WROOM-1U-N8  |  Arduino-ESP32 core 2.x / 3.x
+//
+//  * 8 x analog inputs  : MCP3208 (SPI)  -> raw, volts, mA, scaled value, status
+//  * 8 x digital inputs : TCA6408A U13 (I2C, INT on GPIO48) -> debounced state
+//                         + rising-edge pulse counter
+//  * 8 x relay outputs  : TCA6408A U14 (I2C) -> forced OFF at boot, test via serial
+//  * DS3231 RTC         : timestamp (optional, auto-detected)
+//
+//  Everything is printed on the USB (CH340 -> UART0) serial monitor @115200.
+//  Part 2 (Ethernet / WiFi / GSM upload) will consume the `IoSnapshot` struct.
+//
+//  PlatformIO: see platformio.ini (USB CDC On Boot disabled via build_flags)
+//  Serial goes to UART0 -> CH340G -> USB-C
+//
+//  Serial commands (type + Enter):  help | table | json | rate <ms> |
+//    do <1-8> <0|1> | doall <0|1> | scan | reset | time | settime YYYY-MM-DD HH:MM:SS
+// =============================================================================
+#include <Arduino.h>
+#include <SPI.h>
+#include <Wire.h>
+
+#include "board_pins.h"
+#include "config.h"
+#include "mcp3208.h"
+#include "tca6408.h"
+
+// ----------------------------------------------------------------------------
+//  Data model (shared with the upload code in part 2)
+// ----------------------------------------------------------------------------
+enum AiStatus : uint8_t { AI_OK = 0, AI_OPEN, AI_OVER, AI_OFF };
+
+struct AiReading {
+  uint16_t raw;       // 0..4095 (averaged)
+  float    volts;     // at ADC pin
+  float    mA;        // loop current (current modes)
+  float    value;     // engineering value
+  AiStatus status;
+};
+
+struct IoSnapshot {
+  uint32_t  uptimeMs;
+  char      timestamp[20];   // "YYYY-MM-DD HH:MM:SS" or "" if no RTC
+  AiReading ai[8];
+  bool      di[8];           // true = input energised
+  uint32_t  diCount[8];      // rising-edge counts since boot / reset
+  bool      doState[8];      // relay commands
+  bool      diOk, doOk, adcOk, rtcOk;
+};
+
+static IoSnapshot io = {};
+
+// ----------------------------------------------------------------------------
+//  Drivers / globals
+// ----------------------------------------------------------------------------
+static SPIClass adcSPI(FSPI);   // HSPI left free for the W5500 in part 2
+static MCP3208  adc;
+static TCA6408  diExp;
+static TCA6408  doExp;
+
+static volatile bool diIntFlag = false;
+static void IRAM_ATTR onDiInt() { diIntFlag = true; }
+
+static float    aiFiltered[8];
+static bool     aiFirst = true;
+
+static uint8_t  diStable   = 0x00;  // debounced logical state, bit n = DI(n+1)
+static uint8_t  diLastRaw  = 0x00;
+static uint8_t  diStableCnt[8] = {0};
+static uint8_t  doShadow   = 0x00;  // expander output register image
+
+static bool     jsonMode   = false;
+static uint32_t printMs    = PRINT_MS_DEFAULT;
+static bool     expanderConflict = false;
+
+// ----------------------------------------------------------------------------
+//  Helpers
+// ----------------------------------------------------------------------------
+static const char* aiStatusStr(AiStatus s) {
+  switch (s) {
+    case AI_OK:   return "OK";
+    case AI_OPEN: return "OPEN";
+    case AI_OVER: return "OVER";
+    default:      return "OFF";
+  }
+}
+
+static uint8_t bcd2dec(uint8_t v) { return (v >> 4) * 10 + (v & 0x0F); }
+static uint8_t dec2bcd(uint8_t v) { return ((v / 10) << 4) | (v % 10); }
+
+static bool i2cPresent(uint8_t addr) {
+  Wire.beginTransmission(addr);
+  return Wire.endTransmission() == 0;
+}
+
+static void i2cScan() {
+  Serial.println(F("[I2C] scanning..."));
+  uint8_t n = 0;
+  for (uint8_t a = 1; a < 127; a++) {
+    if (i2cPresent(a)) {
+      Serial.printf("[I2C]   found 0x%02X", a);
+      if (a == 0x20 || a == 0x21) Serial.print(F("  (TCA6408A)"));
+      if (a == 0x68)              Serial.print(F("  (DS3231 RTC)"));
+      Serial.println();
+      n++;
+    }
+  }
+  if (!n) Serial.println(F("[I2C]   no devices - check SDA=GPIO14 / SCL=GPIO21 / 3V3"));
+}
+
+// ----------------------------------------------------------------------------
+//  RTC (DS3231)
+// ----------------------------------------------------------------------------
+static bool rtcRead(char* out /*20*/) {
+  Wire.beginTransmission(RTC_ADDR);
+  Wire.write(0x00);
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom((int)RTC_ADDR, 7) != 7) return false;
+  uint8_t r[7];
+  for (int i = 0; i < 7; i++) r[i] = Wire.read();
+  snprintf(out, 20, "%04u-%02u-%02u %02u:%02u:%02u",
+           2000 + bcd2dec(r[6]), bcd2dec(r[5] & 0x1F), bcd2dec(r[4] & 0x3F),
+           bcd2dec(r[2] & 0x3F), bcd2dec(r[1] & 0x7F), bcd2dec(r[0] & 0x7F));
+  return true;
+}
+
+static bool rtcSet(int Y, int M, int D, int h, int m, int s) {
+  if (Y < 2000 || Y > 2099 || M < 1 || M > 12 || D < 1 || D > 31 ||
+      h < 0 || h > 23 || m < 0 || m > 59 || s < 0 || s > 59) return false;
+  Wire.beginTransmission(RTC_ADDR);
+  Wire.write(0x00);
+  Wire.write(dec2bcd(s));
+  Wire.write(dec2bcd(m));
+  Wire.write(dec2bcd(h));           // 24 h mode
+  Wire.write(1);                    // day-of-week (unused)
+  Wire.write(dec2bcd(D));
+  Wire.write(dec2bcd(M));
+  Wire.write(dec2bcd(Y - 2000));
+  if (Wire.endTransmission() != 0) return false;
+  // clear OSF flag (status reg 0x0F bit 7)
+  Wire.beginTransmission(RTC_ADDR);
+  Wire.write(0x0F);
+  Wire.write(0x00);
+  return Wire.endTransmission() == 0;
+}
+
+// ----------------------------------------------------------------------------
+//  Digital outputs
+// ----------------------------------------------------------------------------
+static bool setDO(uint8_t idx /*0..7*/, bool on) {
+  if (!io.doOk || idx > 7) return false;
+  uint8_t img = doShadow;
+  if (on) img |=  (1 << DO_BIT[idx]);
+  else    img &= ~(1 << DO_BIT[idx]);
+  if (!doExp.writeOutputs(img)) return false;
+  doShadow = img;
+  io.doState[idx] = on;
+  return true;
+}
+
+static void setAllDO(bool on) {
+  for (uint8_t i = 0; i < 8; i++) setDO(i, on);
+}
+
+// ----------------------------------------------------------------------------
+//  Digital inputs  (poll + INT, per-channel debounce, rising-edge counter)
+// ----------------------------------------------------------------------------
+// Read expander and remap to logical DI1..DI8 (bit0 = DI1), true = energised
+static bool readDiLogical(uint8_t& logical) {
+  uint8_t port;
+  if (!diExp.readInputs(port)) return false;
+  logical = 0;
+  for (uint8_t i = 0; i < 8; i++) {
+    bool level  = (port >> DI_BIT[i]) & 1;
+    bool active = DI_ACTIVE_LOW ? !level : level;
+    if (active) logical |= (1 << i);
+  }
+  return true;
+}
+
+static void serviceDigitalInputs(bool force) {
+  static uint32_t last = 0;
+  uint32_t now = millis();
+  if (!force && (now - last) < DI_POLL_MS) return;
+  last = now;
+  if (!io.diOk) return;
+
+  uint8_t logical;
+  if (!readDiLogical(logical)) {        // reading also clears the INT line
+    static uint32_t lastErr = 0;
+    if (now - lastErr > 2000) { Serial.println(F("[DI] I2C read failed")); lastErr = now; }
+    return;
+  }
+
+  for (uint8_t i = 0; i < 8; i++) {
+    bool rawBit    = (logical   >> i) & 1;
+    bool lastBit   = (diLastRaw >> i) & 1;
+    bool stableBit = (diStable  >> i) & 1;
+
+    if (rawBit != lastBit) { diStableCnt[i] = 0; continue; }
+    if (rawBit == stableBit) continue;
+
+    if (++diStableCnt[i] >= DI_DEBOUNCE_SAMPLES) {
+      diStableCnt[i] = 0;
+      if (rawBit) { diStable |= (1 << i); io.diCount[i]++; }
+      else        { diStable &= ~(1 << i); }
+      io.di[i] = rawBit;
+      if (!jsonMode)
+        Serial.printf("[DI] DI%u -> %s  (count %lu)\n", i + 1, rawBit ? "ON" : "OFF",
+                      (unsigned long)io.diCount[i]);
+    }
+  }
+  diLastRaw = logical;
+}
+
+// ----------------------------------------------------------------------------
+//  Analog inputs
+// ----------------------------------------------------------------------------
+static void serviceAnalogInputs() {
+  static uint32_t last = 0;
+  uint32_t now = millis();
+  if ((now - last) < AI_SAMPLE_MS) return;
+  last = now;
+
+  for (uint8_t ch = 0; ch < 8; ch++) {
+    const AiChannelCfg& c = AI_CFG[ch];
+    AiReading& r = io.ai[ch];
+
+    if (c.mode == AI_MODE_DISABLED) { r = { 0, 0, 0, 0, AI_OFF }; continue; }
+
+    uint16_t sample = adc.readAvg(ch, AI_OVERSAMPLE);
+    aiFiltered[ch] = aiFirst ? sample
+                             : aiFiltered[ch] + AI_FILTER_ALPHA * (sample - aiFiltered[ch]);
+
+    r.raw    = (uint16_t)(aiFiltered[ch] + 0.5f);
+    r.volts  = aiFiltered[ch] * ADC_VREF / ADC_FULL_SCALE;
+    r.mA     = r.volts / AI_SHUNT_OHMS * 1000.0f;
+    r.status = AI_OK;
+
+    float span = c.engHi - c.engLo;
+    switch (c.mode) {
+      case AI_MODE_4_20MA:
+        r.value = c.engLo + (r.mA - 4.0f) / 16.0f * span;
+        if (r.mA < AI_OPEN_MA) r.status = AI_OPEN;
+        break;
+      case AI_MODE_0_20MA:
+        r.value = c.engLo + (r.mA / 20.0f) * span;
+        break;
+      case AI_MODE_VOLTAGE: {
+        float vin = r.volts * AI_VOLT_DIVIDER_GAIN;
+        r.mA    = 0;
+        r.value = c.engLo + vin / (ADC_VREF * AI_VOLT_DIVIDER_GAIN) * span;
+        break;
+      }
+      case AI_MODE_RAW:
+      default:
+        r.value = r.raw;
+        break;
+    }
+    if (sample >= AI_SAT_RAW) r.status = AI_OVER;
+
+    // clamp scaled value to configured range (raw mode excluded)
+    if (c.mode != AI_MODE_RAW) {
+      float lo = min(c.engLo, c.engHi), hi = max(c.engLo, c.engHi);
+      r.value = constrain(r.value, lo, hi);
+    }
+  }
+  aiFirst = false;
+}
+
+// ----------------------------------------------------------------------------
+//  Reporting
+// ----------------------------------------------------------------------------
+static void printTable() {
+  Serial.println();
+  Serial.printf("=== Mach-Logic-Pro I/O | up %lu s", (unsigned long)(io.uptimeMs / 1000));
+  if (io.rtcOk) Serial.printf(" | %s", io.timestamp);
+  Serial.println(F(" ==="));
+
+  Serial.println(F("CH   RAW    VOLT     mA      VALUE  UNIT  STATUS"));
+  for (uint8_t i = 0; i < 8; i++) {
+    const AiReading& r = io.ai[i];
+    Serial.printf("%-4s %4u  %6.3f  %6.2f  %9.2f  %-4s  %s\n",
+                  AI_CFG[i].name, r.raw, r.volts, r.mA, r.value, AI_CFG[i].unit,
+                  aiStatusStr(r.status));
+  }
+
+  Serial.print(F("DI   : "));
+  for (uint8_t i = 0; i < 8; i++) Serial.printf("%u:%s ", i + 1, io.di[i] ? "ON " : "off");
+  Serial.println(io.diOk ? "" : "  [EXPANDER NOT FOUND]");
+
+  Serial.print(F("CNT  : "));
+  for (uint8_t i = 0; i < 8; i++) Serial.printf("%u:%-4lu ", i + 1, (unsigned long)io.diCount[i]);
+  Serial.println();
+
+  Serial.print(F("DO   : "));
+  for (uint8_t i = 0; i < 8; i++) Serial.printf("%u:%s ", i + 1, io.doState[i] ? "ON " : "off");
+  Serial.println(io.doOk ? "" : "  [DISABLED]");
+}
+
+static void printJson() {
+  Serial.printf("{\"up\":%lu,\"ts\":\"%s\",\"ai\":[", (unsigned long)io.uptimeMs, io.timestamp);
+  for (uint8_t i = 0; i < 8; i++) {
+    const AiReading& r = io.ai[i];
+    Serial.printf("%s{\"ch\":%u,\"raw\":%u,\"v\":%.3f,\"ma\":%.2f,\"val\":%.2f,\"st\":\"%s\"}",
+                  i ? "," : "", i + 1, r.raw, r.volts, r.mA, r.value, aiStatusStr(r.status));
+  }
+  Serial.print(F("],\"di\":["));
+  for (uint8_t i = 0; i < 8; i++) Serial.printf("%s%u", i ? "," : "", io.di[i] ? 1 : 0);
+  Serial.print(F("],\"dic\":["));
+  for (uint8_t i = 0; i < 8; i++) Serial.printf("%s%lu", i ? "," : "", (unsigned long)io.diCount[i]);
+  Serial.print(F("],\"do\":["));
+  for (uint8_t i = 0; i < 8; i++) Serial.printf("%s%u", i ? "," : "", io.doState[i] ? 1 : 0);
+  Serial.println(F("]}"));
+}
+
+static void serviceReport() {
+  static uint32_t last = 0;
+  uint32_t now = millis();
+  if ((now - last) < printMs) return;
+  last = now;
+
+  io.uptimeMs = now;
+  io.timestamp[0] = '\0';
+  if (io.rtcOk && !rtcRead(io.timestamp)) io.timestamp[0] = '\0';
+
+  if (jsonMode) printJson(); else printTable();
+}
+
+// ----------------------------------------------------------------------------
+//  Serial command line
+// ----------------------------------------------------------------------------
+static void printHelp() {
+  Serial.println(F(
+    "Commands:\n"
+    "  table                 human-readable report\n"
+    "  json                  one JSON line per report (for logging / part 2)\n"
+    "  rate <ms>             report period (100..60000)\n"
+    "  do <1-8> <0|1>        switch a relay\n"
+    "  doall <0|1>           switch all relays\n"
+    "  reset                 clear DI pulse counters\n"
+    "  scan                  I2C bus scan\n"
+    "  time                  read RTC\n"
+    "  settime YYYY-MM-DD HH:MM:SS"));
+}
+
+static void handleCommand(char* line) {
+  int a, b, Y, M, D, h, m, s;
+  if (!strcmp(line, "help") || !strcmp(line, "?")) printHelp();
+  else if (!strcmp(line, "table")) { jsonMode = false; Serial.println(F("OK table mode")); }
+  else if (!strcmp(line, "json"))  { jsonMode = true;  Serial.println(F("OK json mode")); }
+  else if (sscanf(line, "rate %d", &a) == 1 && a >= 100 && a <= 60000) {
+    printMs = a; Serial.printf("OK rate %d ms\n", a);
+  }
+  else if (sscanf(line, "do %d %d", &a, &b) == 2 && a >= 1 && a <= 8) {
+    Serial.println(setDO(a - 1, b != 0) ? "OK" : "ERR (DO expander not available)");
+  }
+  else if (sscanf(line, "doall %d", &a) == 1) { setAllDO(a != 0); Serial.println(F("OK")); }
+  else if (!strcmp(line, "reset")) { memset(io.diCount, 0, sizeof(io.diCount)); Serial.println(F("OK counters cleared")); }
+  else if (!strcmp(line, "scan"))  i2cScan();
+  else if (!strcmp(line, "time")) {
+    char t[20];
+    if (rtcRead(t)) Serial.println(t); else Serial.println(F("ERR RTC not found"));
+  }
+  else if (sscanf(line, "settime %d-%d-%d %d:%d:%d", &Y, &M, &D, &h, &m, &s) == 6) {
+    if (rtcSet(Y, M, D, h, m, s)) { io.rtcOk = true; Serial.println(F("OK time set")); }
+    else Serial.println(F("ERR bad value or RTC not found"));
+  }
+  else if (line[0]) Serial.println(F("ERR unknown command, type 'help'"));
+}
+
+static void serviceSerial() {
+  static char buf[48];
+  static uint8_t len = 0;
+  while (Serial.available()) {
+    char c = (char)Serial.read();
+    if (c == '\r') continue;
+    if (c == '\n') { buf[len] = 0; handleCommand(buf); len = 0; }
+    else if (len < sizeof(buf) - 1) buf[len++] = (char)tolower((unsigned char)c);
+  }
+}
+
+// ----------------------------------------------------------------------------
+//  Heartbeat LED
+// ----------------------------------------------------------------------------
+static void serviceLed() {
+  static uint32_t last = 0;
+  static bool on = false;
+  uint32_t now = millis();
+  bool fault = !io.diOk || expanderConflict;
+  uint32_t period = fault ? 150 : 500;          // fast blink = hardware fault
+  if (now - last >= period) { last = now; on = !on; digitalWrite(PIN_LED1, on); }
+}
+
+// ----------------------------------------------------------------------------
+//  Setup
+// ----------------------------------------------------------------------------
+static void setupExpanders() {
+  diExp.begin(Wire, DI_EXP_ADDR);
+  doExp.begin(Wire, DO_EXP_ADDR);
+
+  bool diFound = diExp.present();
+  bool doFound = doExp.present();
+
+  // Both chips strapped to the same (undefined) address -> only one address answers.
+  if (diFound != doFound) {
+    expanderConflict = true;
+    Serial.println(F("!! Only ONE TCA6408A address answers (0x20/0x21)."));
+    Serial.println(F("!! Both expanders probably share an address (ADDR on 10k/10k divider)."));
+    Serial.println(F("!! Fix: U13 remove R178 (DI=0x20), U14 remove R212 (DO=0x21)."));
+    Serial.println(F("!! Relays DISABLED for safety. DI read is attempted but may be invalid."));
+    // read DI from whichever address responded, never drive outputs
+    diExp.begin(Wire, diFound ? DI_EXP_ADDR : DO_EXP_ADDR);
+    diFound = true;
+    doFound = false;
+  }
+
+  // ---- DI expander: all inputs, no inversion ----
+  if (diFound) {
+    bool ok = diExp.writeReg(TCA6408::POLARITY, 0x00) && diExp.setDirection(0xFF);
+    uint8_t initial = 0;
+    ok = ok && readDiLogical(initial);           // also clears pending INT
+    io.diOk = ok;
+    // Seed debounce state so inputs already ON at boot are not counted as pulses
+    diStable = diLastRaw = initial;
+    for (uint8_t i = 0; i < 8; i++) io.di[i] = (initial >> i) & 1;
+  }
+  Serial.printf("[DI] TCA6408A @0x%02X : %s\n", diExp.address(), io.diOk ? "OK" : "NOT FOUND");
+
+  // ---- DO expander: outputs, all relays OFF (write output reg BEFORE direction) ----
+  if (doFound) {
+    bool ok = doExp.writeOutputs(0x00) && doExp.writeReg(TCA6408::POLARITY, 0x00)
+              && doExp.setDirection(0x00);
+    io.doOk = ok;
+    doShadow = 0x00;
+  }
+  Serial.printf("[DO] TCA6408A @0x%02X : %s\n", DO_EXP_ADDR,
+                io.doOk ? "OK (all relays OFF)" : (expanderConflict ? "DISABLED" : "NOT FOUND"));
+
+  pinMode(PIN_DI_INT, INPUT_PULLUP);              // R177 already pulls up
+  attachInterrupt(digitalPinToInterrupt(PIN_DI_INT), onDiInt, FALLING);
+}
+
+static void setupAdc() {
+  adcSPI.begin(PIN_ADC_CLK, PIN_ADC_MISO, PIN_ADC_MOSI, PIN_ADC_CS);
+  adc.begin(adcSPI, PIN_ADC_CS, ADC_SPI_HZ);
+
+  // Sanity: a missing/unsoldered MCP3208 usually reads all-0 or all-4095
+  uint8_t zeros = 0, full = 0;
+  for (uint8_t ch = 0; ch < 8; ch++) {
+    uint16_t v = adc.read(ch);
+    if (v == 0) zeros++;
+    if (v == 4095) full++;
+  }
+  io.adcOk = !(full == 8);
+  Serial.printf("[AI] MCP3208 on SPI CLK%u MISO%u MOSI%u CS%u : %s\n",
+                PIN_ADC_CLK, PIN_ADC_MISO, PIN_ADC_MOSI, PIN_ADC_CS,
+                full == 8 ? "SUSPECT (all 4095 - check MISO/CS)"
+                : zeros == 8 ? "OK (all channels 0 - no loops connected?)" : "OK");
+}
+
+void setup() {
+  Serial.begin(SERIAL_BAUD);
+  delay(300);
+  Serial.println(F("\n\n=== Mach-Logic-Pro 1.0 | I/O acquisition | part 1 ==="));
+
+  pinMode(PIN_LED1, OUTPUT);
+  pinMode(PIN_LED2, OUTPUT);
+  digitalWrite(PIN_LED1, LOW);
+  digitalWrite(PIN_LED2, LOW);
+
+  Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL, I2C_FREQ_HZ);
+  i2cScan();
+
+  setupExpanders();
+  setupAdc();
+
+  io.rtcOk = i2cPresent(RTC_ADDR) && rtcRead(io.timestamp);
+  Serial.printf("[RTC] DS3231 : %s %s\n", io.rtcOk ? "OK" : "not found", io.rtcOk ? io.timestamp : "");
+
+  serviceDigitalInputs(true);
+  Serial.println(F("Type 'help' for commands.\n"));
+}
+
+// ----------------------------------------------------------------------------
+//  Loop (non-blocking)
+// ----------------------------------------------------------------------------
+void loop() {
+  bool intHit = false;
+  if (diIntFlag) { diIntFlag = false; intHit = true; }
+  serviceDigitalInputs(intHit);
+
+  serviceAnalogInputs();
+  serviceReport();
+  serviceSerial();
+  serviceLed();
+
+  digitalWrite(PIN_LED2, diStable != 0);   // LED2 = any DI active
+}
