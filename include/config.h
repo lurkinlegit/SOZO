@@ -74,3 +74,9 @@ static const uint8_t DO_BIT[8] = { 4, 5, 6, 7, 0, 1, 2, 3 };
 
 // PC817 pulls the expander pin LOW when the field input is energised.
 #define DI_ACTIVE_LOW        1
+
+// ---------------- Relay test mode (Stage 3) ----------------
+// 1 = each relay follows its digital input: DI1 ON -> DO1 ON, DI1 OFF -> DO1 OFF,
+//     ... DI8 -> DO8. Lets you test every relay with a 24 V signal.
+// Can be switched at run time with the serial command "mirror 0" / "mirror 1".
+#define DO_MIRROR_DI_DEFAULT 1
