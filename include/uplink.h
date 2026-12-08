@@ -9,10 +9,10 @@
 //  Only the selected link is started. Once it has an IP address, the same
 //  MQTT client (esp-mqtt) connects and publishes.
 //
-//  Topics  (<prefix> from secrets.h, <id> = "mlp-" + last 3 MAC bytes):
-//    <prefix>/<id>/telemetry   QoS1          I/O snapshot (10 s, GSM 60 s)
-//    <prefix>/<id>/status      QoS1 retained "online" on connect, "offline" = last will
-//    <prefix>/<id>/info        QoS0 retained IP, signal, link, firmware, heap
+//  Topics  (<prefix>/<group> from secrets.h, <deviceID> = 12-hex MAC):
+//    <prefix>/<group>/<deviceID>          QoS1           telemetry (10 s, GSM 60 s)
+//    <prefix>/<group>/<deviceID>/status   QoS1 retained  "online" / "offline" (last will)
+//  e.g.  Org_sozo/Ficus_GW/A0B1C2A1678C
 // =============================================================================
 #pragma once
 #include <Arduino.h>
@@ -26,9 +26,17 @@ void        uplinkBegin(LinkMode mode);  // call once in setup()
 void        uplinkService();             // call every loop()
 void        uplinkPrintStatus();         // serial "mqtt" command
 void        uplinkModemCmd(const char* at);  // serial "at ..." command (GSM only)
-const char* uplinkDeviceId();
+
+// Identity / link details used in the telemetry message
+const char* uplinkDeviceId();            // "A0B1C2A1678C"
+const char* uplinkMac();                 // "A0:B1:C2:A1:67:8C"
+const char* uplinkLinkTag();             // "eth" / "wifi" / "gsm"
+String      uplinkIp();                  // "" until the link has an address
+const char* uplinkImei();                // GSM only, "" otherwise
+const char* uplinkSimId();               // SIM ICCID, GSM only, "" otherwise
+int         uplinkSigQ();                // 0..31, 99 = unknown / not applicable
+const char* uplinkLocation();            // from secrets.h (DEVICE_LOCATION)
+const char* uplinkDeviceType();          // from secrets.h (DEVICE_TYPE)
 
 // Implemented in main.cpp: writes the telemetry JSON into buf, returns length.
-// ts = UTC ISO time, or nullptr to use the RTC time.
-size_t buildTelemetryJson(char* buf, size_t len, uint32_t seq,
-                          const char* link, const char* ts);
+size_t buildTelemetryJson(char* buf, size_t len, uint32_t seq);

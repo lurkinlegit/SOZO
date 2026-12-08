@@ -28,6 +28,7 @@
 #include "mode_select.h"
 #include "uplink.h"
 #include <stdarg.h>
+#include <time.h>
 
 // ----------------------------------------------------------------------------
 //  Data model (shared with the upload code in part 2)
@@ -146,6 +147,54 @@ static bool rtcSet(int Y, int M, int D, int h, int m, int s) {
   Wire.write(0x0F);
   Wire.write(0x00);
   return Wire.endTransmission() == 0;
+}
+
+// RTC time as ISO 8601 UTC ("2026-12-08T08:15:00Z") for the telemetry "ts".
+// Returns false (out = "") if there is no RTC, its oscillator stopped (OSF),
+// or it was never set (year before 2025) - the back-end then gets ts = "".
+static bool rtcReadIso(char* out, size_t n) {
+  out[0] = 0;
+  if (!io.rtcOk) return false;
+  Wire.beginTransmission(RTC_ADDR);
+  Wire.write(0x0F);                                   // status register
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom((int)RTC_ADDR, 1) != 1) return false;
+  if (Wire.read() & 0x80) return false;               // OSF: time not valid
+
+  Wire.beginTransmission(RTC_ADDR);
+  Wire.write(0x00);
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom((int)RTC_ADDR, 7) != 7) return false;
+  uint8_t r[7];
+  for (int i = 0; i < 7; i++) r[i] = Wire.read();
+  int year = 2000 + bcd2dec(r[6]);
+  if (year < 2025) return false;                      // never set
+  snprintf(out, n, "%04d-%02u-%02uT%02u:%02u:%02uZ", year,
+           bcd2dec(r[5] & 0x1F), bcd2dec(r[4] & 0x3F),
+           bcd2dec(r[2] & 0x3F), bcd2dec(r[1] & 0x7F), bcd2dec(r[0] & 0x7F));
+  return true;
+}
+
+// Keep the RTC on UTC from internet time (NTP is started by the uplink once
+// the link has an IP). First sync as soon as NTP answers, then every 6 h.
+static void serviceTimeSync() {
+  static uint32_t lastCheck = 0, lastSync = 0;
+  static bool synced = false;
+  uint32_t now = millis();
+  if (now - lastCheck < 10000) return;
+  lastCheck = now;
+  if (!io.rtcOk || (synced && now - lastSync < 6UL * 3600UL * 1000UL)) return;
+
+  time_t t = time(nullptr);
+  if (t < 1735689600) return;                         // NTP not answered yet (< 2025)
+  struct tm g;
+  gmtime_r(&t, &g);
+  if (rtcSet(g.tm_year + 1900, g.tm_mon + 1, g.tm_mday, g.tm_hour, g.tm_min, g.tm_sec)) {
+    synced = true;
+    lastSync = now;
+    Serial.printf("[RTC] set from NTP: %04d-%02d-%02d %02d:%02d:%02d UTC\n",
+                  g.tm_year + 1900, g.tm_mon + 1, g.tm_mday, g.tm_hour, g.tm_min, g.tm_sec);
+  }
 }
 
 // ----------------------------------------------------------------------------
@@ -313,29 +362,62 @@ static void jadd(char* buf, size_t len, size_t& o, const char* fmt, ...) {
 }
 
 // Shared by the serial "json" report and the MQTT telemetry message.
-size_t buildTelemetryJson(char* buf, size_t len, uint32_t seq, const char* link, const char* ts) {
+// Telemetry payload (Ficus-GW format) - shared by the serial "json" report and
+// MQTT. This is the contract with the back-end: see README section 9.
+// Any change to field names or structure => bump TELEMETRY_SCHEMA.
+#define TELEMETRY_SCHEMA 1
+
+size_t buildTelemetryJson(char* buf, size_t len, uint32_t seq) {
   size_t o = 0;
-  if (!ts) ts = io.timestamp;                       // RTC fallback ("" if no RTC)
-  jadd(buf, len, o, "{\"seq\":%lu,\"ts\":\"%s\",\"up\":%lu,\"link\":\"%s\",\"ai\":[",
-       (unsigned long)seq, ts, (unsigned long)(millis() / 1000), link);
+  char ts[24];
+  rtcReadIso(ts, sizeof(ts));                         // "" if RTC not valid
+
+  // ---- identity + link
+  jadd(buf, len, o,
+       "{\"schema\":%d,\"location\":{\"name\":\"%s\"},\"deviceID\":\"%s\",\"type\":\"%s\","
+       "\"fw\":\"%s\",\"ip\":\"%s\",\"mac\":\"%s\",\"imei\":\"%s\",\"simnumber\":\"%s\","
+       "\"link\":\"%s\",\"sigQ\":%d,\"ts\":\"%s\",\"seq\":%lu,\"uptime_s\":%lu,",
+       TELEMETRY_SCHEMA, uplinkLocation(), uplinkDeviceId(), uplinkDeviceType(),
+       FW_VERSION, uplinkIp().c_str(), uplinkMac(), uplinkImei(), uplinkSimId(),
+       uplinkLinkTag(), uplinkSigQ(), ts, (unsigned long)seq, (unsigned long)(millis() / 1000));
+
+  // ---- modbus: RS485 reading not implemented yet -> empty list
+  jadd(buf, len, o, "\"modbus\":[],");
+
+  // ---- Analog: [{"ch":"AI1","value":50.00,"unit":"%","mA":12.00,"status":"OK"}, ...]
+  jadd(buf, len, o, "\"Analog\":[");
   for (uint8_t i = 0; i < 8; i++) {
+    const AiChannelCfg& c = AI_CFG[i];
     const AiReading& r = io.ai[i];
-    jadd(buf, len, o, "%s{\"ch\":%u,\"raw\":%u,\"v\":%.3f,\"ma\":%.2f,\"val\":%.2f,\"st\":\"%s\"}",
-         i ? "," : "", i + 1, r.raw, r.volts, r.mA, r.value, aiStatusStr(r.status));
+    jadd(buf, len, o, "%s{\"ch\":\"%s\",", i ? "," : "", c.name);
+    if (r.status == AI_OPEN || r.status == AI_OFF) jadd(buf, len, o, "\"value\":null");
+    else                                          jadd(buf, len, o, "\"value\":%.2f", r.value);
+    jadd(buf, len, o, ",\"unit\":\"%s\"", c.mode == AI_MODE_RAW ? "counts" : c.unit);
+    if (c.mode == AI_MODE_4_20MA || c.mode == AI_MODE_0_20MA)
+      jadd(buf, len, o, ",\"mA\":%.2f", r.mA);
+    else if (c.mode == AI_MODE_VOLTAGE)
+      jadd(buf, len, o, ",\"V\":%.3f", r.volts);
+    jadd(buf, len, o, ",\"status\":\"%s\"}", r.status == AI_OFF ? "DISABLED" : aiStatusStr(r.status));
   }
-  jadd(buf, len, o, "],\"di\":[");
-  for (uint8_t i = 0; i < 8; i++) jadd(buf, len, o, "%s%u", i ? "," : "", io.di[i] ? 1 : 0);
-  jadd(buf, len, o, "],\"dic\":[");
-  for (uint8_t i = 0; i < 8; i++) jadd(buf, len, o, "%s%lu", i ? "," : "", (unsigned long)io.diCount[i]);
-  jadd(buf, len, o, "],\"do\":[");
-  for (uint8_t i = 0; i < 8; i++) jadd(buf, len, o, "%s%u", i ? "," : "", io.doState[i] ? 1 : 0);
+
+  // ---- Digital_in: [{"ch":"DI1","state":1,"count":42}, ...]
+  jadd(buf, len, o, "],\"Digital_in\":[");
+  for (uint8_t i = 0; i < 8; i++)
+    jadd(buf, len, o, "%s{\"ch\":\"DI%u\",\"state\":%u,\"count\":%lu}", i ? "," : "", i + 1,
+         io.di[i] ? 1 : 0, (unsigned long)io.diCount[i]);
+
+  // ---- Digital_out: [{"ch":"DO1","state":0}, ...]
+  jadd(buf, len, o, "],\"Digital_out\":[");
+  for (uint8_t i = 0; i < 8; i++)
+    jadd(buf, len, o, "%s{\"ch\":\"DO%u\",\"state\":%u}", i ? "," : "", i + 1, io.doState[i] ? 1 : 0);
+
   jadd(buf, len, o, "]}");
   return o;
 }
 
 static void printJson() {
-  static char buf[1024];
-  buildTelemetryJson(buf, sizeof(buf), 0, "serial", nullptr);
+  static char buf[2048];
+  buildTelemetryJson(buf, sizeof(buf), 0);
   Serial.println(buf);
 }
 
@@ -366,7 +448,7 @@ static void printHelp() {
     "  reset                 clear DI pulse counters\n"
     "  scan                  I2C bus scan\n"
     "  time                  read RTC\n"
-    "  settime YYYY-MM-DD HH:MM:SS\n"
+    "  settime YYYY-MM-DD HH:MM:SS   set RTC in UTC (IST - 5:30)\n"
     "  mode                  show link mode\n"
     "  mode <eth|wifi|gsm>   set link mode (same as BOOT button, restarts)\n"
     "  mqtt                  show link / MQTT status\n"
@@ -539,4 +621,5 @@ void loop() {
   serviceSerial();
   modeSelectService();                     // BOOT button + mode LEDs
   uplinkService();                         // MQTT telemetry
+  serviceTimeSync();                       // NTP -> RTC (UTC)
 }

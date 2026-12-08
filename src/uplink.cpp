@@ -16,6 +16,15 @@
 #ifndef GSM_PIN
 #define GSM_PIN  ""
 #endif
+#ifndef MQTT_GROUP
+#define MQTT_GROUP       "Ficus_GW"
+#endif
+#ifndef DEVICE_LOCATION
+#define DEVICE_LOCATION  "sozo"
+#endif
+#ifndef DEVICE_TYPE
+#define DEVICE_TYPE      "Ficus-GW"
+#endif
 
 // ---- GSM timing (check against the Neoway N706 hardware guide) ----
 #define GSM_PWRKEY_MS      1200     // PWRKEY press length to switch the modem on
@@ -27,8 +36,9 @@
 //  State
 // ----------------------------------------------------------------------------
 static LinkMode   linkMode = LINK_ETH;
-static char       deviceId[16];
-static char       tTelemetry[96], tStatus[96], tInfo[96];
+static char       deviceId[16];         // "A0B1C2A1678C"
+static char       macStr[20];           // "A0:B1:C2:A1:67:8C"
+static char       tTelemetry[128], tStatus[128];
 
 static esp_mqtt_client_handle_t mqtt = nullptr;
 static volatile bool mqttConnected = false;
@@ -46,8 +56,10 @@ static GsmState   gsm = G_OFF;
 static uint32_t   gsmT = 0;
 static uint8_t    gsmTries = 0;
 static int        gsmCsq = 99;          // last AT+CSQ value (0-31, 99 = unknown)
+static char       gsmImei[20]  = "";
+static char       gsmIccid[24] = "";
 
-static const char* linkTag() {
+const char* uplinkLinkTag() {
   switch (linkMode) {
     case LINK_ETH:  return "eth";
     case LINK_WIFI: return "wifi";
@@ -55,7 +67,8 @@ static const char* linkTag() {
   }
 }
 
-static String localIp() {
+String uplinkIp() {
+  if (!haveIp) return String("");
   switch (linkMode) {
     case LINK_ETH:  return ETH.localIP().toString();
     case LINK_WIFI: return WiFi.localIP().toString();
@@ -70,23 +83,33 @@ static int signalDbm() {
   return 0;
 }
 
-const char* uplinkDeviceId() { return deviceId; }
+// Signal quality on the GSM "CSQ" scale for every link: 0..31, 99 = unknown.
+// WiFi RSSI is mapped onto the same scale (CSQ = (dBm + 113) / 2).
+int uplinkSigQ() {
+  if (linkMode == LINK_GSM)  return gsmCsq;
+  if (linkMode == LINK_WIFI && WiFi.isConnected()) {
+    int q = (WiFi.RSSI() + 113) / 2;
+    return q < 0 ? 0 : (q > 31 ? 31 : q);
+  }
+  return 99;                                   // Ethernet: not applicable
+}
+
+const char* uplinkDeviceId()   { return deviceId; }
+const char* uplinkMac()        { return macStr; }
+const char* uplinkImei()       { return gsmImei; }
+const char* uplinkSimId()      { return gsmIccid; }
+const char* uplinkLocation()   { return DEVICE_LOCATION; }
+const char* uplinkDeviceType() { return DEVICE_TYPE; }
 
 // ----------------------------------------------------------------------------
 //  MQTT (same for all three links)
 // ----------------------------------------------------------------------------
 static void publishOnline() {
-  char msg[96];
-  snprintf(msg, sizeof(msg), "{\"state\":\"online\",\"link\":\"%s\",\"fw\":\"%s\"}",
-           linkTag(), FW_VERSION);
+  char msg[160];
+  snprintf(msg, sizeof(msg),
+           "{\"state\":\"online\",\"deviceID\":\"%s\",\"link\":\"%s\",\"fw\":\"%s\"}",
+           deviceId, uplinkLinkTag(), FW_VERSION);
   esp_mqtt_client_publish(mqtt, tStatus, msg, 0, 1, 1);
-
-  char info[192];
-  snprintf(info, sizeof(info),
-           "{\"ip\":\"%s\",\"signal_dbm\":%d,\"link\":\"%s\",\"fw\":\"%s\",\"heap\":%u}",
-           localIp().c_str(), signalDbm(), linkTag(), FW_VERSION,
-           (unsigned)ESP.getFreeHeap());
-  esp_mqtt_client_publish(mqtt, tInfo, info, 0, 0, 1);
 }
 
 // Runs in the esp-mqtt task - keep it short.
@@ -95,7 +118,7 @@ static void onMqttEvent(void*, esp_event_base_t, int32_t id, void* data) {
   switch ((esp_mqtt_event_id_t)id) {
     case MQTT_EVENT_CONNECTED:
       mqttConnected = true;
-      Serial.printf("[MQTT] connected as %s over %s\n", deviceId, linkTag());
+      Serial.printf("[MQTT] connected as %s over %s\n", deviceId, uplinkLinkTag());
       publishOnline();
       break;
     case MQTT_EVENT_DISCONNECTED:
@@ -117,7 +140,8 @@ static void onMqttEvent(void*, esp_event_base_t, int32_t id, void* data) {
 static void startMqtt() {
   if (mqttStarted) return;
 
-  static const char lwt[] = "{\"state\":\"offline\"}";
+  static char lwt[96];
+  snprintf(lwt, sizeof(lwt), "{\"state\":\"offline\",\"deviceID\":\"%s\"}", deviceId);
   esp_mqtt_client_config_t cfg = {};
   cfg.broker.address.uri                  = MQTT_URI;
   cfg.credentials.username                = MQTT_USER;
@@ -129,6 +153,8 @@ static void startMqtt() {
   cfg.session.last_will.qos               = 1;
   cfg.session.last_will.retain            = 1;
   cfg.network.reconnect_timeout_ms        = 5000;
+  cfg.buffer.size                         = 3072;   // telemetry is ~1.5 KB
+  cfg.buffer.out_size                     = 3072;
 
   mqtt = esp_mqtt_client_init(&cfg);
   if (!mqtt) { Serial.println(F("[MQTT] init failed")); return; }
@@ -140,7 +166,7 @@ static void startMqtt() {
 
 static void onGotIp(const char* who) {
   haveIp = true;
-  Serial.printf("[%s] got IP %s\n", who, localIp().c_str());
+  Serial.printf("[%s] got IP %s\n", who, uplinkIp().c_str());
   if (!ntpStarted) { configTime(0, 0, "pool.ntp.org", "time.google.com"); ntpStarted = true; }
   startMqtt();                         // esp-mqtt reconnects on its own after this
 }
@@ -199,14 +225,39 @@ static String modemCmd(const char* at, int timeoutMs = 1500) {
   return r;
 }
 
+// Keep only the digits (and letters, for ICCIDs ending in F) of a modem reply
+static void extractId(const String& r, char* out, size_t n, size_t minLen) {
+  size_t k = 0;
+  for (size_t i = 0; i < r.length() && k < n - 1; i++) {
+    char c = r[i];
+    if (isdigit((unsigned char)c) || (k >= 18 && isalpha((unsigned char)c))) out[k++] = c;
+    else if (k >= minLen) break;          // stop after the first long number
+    else k = 0;                           // short digit runs (e.g. "+CCID:") are dropped
+  }
+  out[k] = 0;
+  if (k < minLen) out[0] = 0;
+}
+
 static void gsmDiagnostics() {
   Serial.printf("[GSM] ATI       : %s\n", modemCmd("ATI").c_str());
+  extractId(modemCmd("AT+CGSN"), gsmImei, sizeof(gsmImei), 15);
+  String cc = modemCmd("AT+CCID");
+  if (cc.indexOf("ERROR") >= 0) cc = modemCmd("AT+ICCID");
+  extractId(cc, gsmIccid, sizeof(gsmIccid), 18);
+  Serial.printf("[GSM] IMEI      : %s\n", gsmImei[0] ? gsmImei : "(not read)");
+  Serial.printf("[GSM] SIM ICCID : %s\n", gsmIccid[0] ? gsmIccid : "(not read)");
   Serial.printf("[GSM] SIM       : %s\n", modemCmd("AT+CPIN?").c_str());
   String csq = modemCmd("AT+CSQ");
   int p = csq.indexOf(':');
   if (p >= 0) gsmCsq = csq.substring(p + 1).toInt();
   Serial.printf("[GSM] signal    : %s  (%d dBm)\n", csq.c_str(), signalDbm());
   Serial.printf("[GSM] register  : %s\n", modemCmd("AT+CEREG?").c_str());
+}
+
+static void pppConfigure() {             // re-applied before every PPP.begin()
+  PPP.setApn(GSM_APN);
+  if (strlen(GSM_PIN)) PPP.setPin(GSM_PIN);
+  PPP.setPins(PIN_GSM_TXD, PIN_GSM_RXD);   // no RTS/CTS on this board
 }
 
 static void startGsm() {
@@ -218,10 +269,6 @@ static void startGsm() {
   if (strlen(GSM_APN) == 0)
     Serial.println(F("[GSM] WARNING: GSM_APN is empty in secrets.h"));
 
-  PPP.setApn(GSM_APN);
-  if (strlen(GSM_PIN)) PPP.setPin(GSM_PIN);
-  PPP.setPins(PIN_GSM_TXD, PIN_GSM_RXD);   // no RTS/CTS on this board
-
   // The modem may still be on from before an ESP restart: try it first,
   // and only press PWRKEY if it does not answer (PWRKEY toggles on/off).
   gsm = G_BEGIN;
@@ -232,6 +279,7 @@ static void startGsm() {
 static void serviceGsm(uint32_t now) {
   switch (gsm) {
     case G_BEGIN:
+      pppConfigure();
       if (PPP.begin(PPP_MODEM_GENERIC, 1, GSM_BAUD)) {
         Serial.println(F("[GSM] modem answers AT"));
         gsmDiagnostics();
@@ -284,7 +332,7 @@ void uplinkModemCmd(const char* at) {
   if (linkMode != LINK_GSM)      { Serial.println(F("ERR at: link mode is not GSM")); return; }
   if (gsm == G_DATA)             { Serial.println(F("ERR at: modem is in PPP data mode")); return; }
   if (gsm != G_ATTACH && gsm != G_FAILED) { Serial.println(F("ERR at: modem not started yet")); return; }
-  Serial.println(modemCmd(at, 5000));
+  Serial.println(modemCmd(at, 5000).c_str());
 }
 
 // ----------------------------------------------------------------------------
@@ -295,12 +343,14 @@ void uplinkBegin(LinkMode mode) {
 
   uint8_t mac[6];
   esp_read_mac(mac, ESP_MAC_WIFI_STA);
-  snprintf(deviceId, sizeof(deviceId), "mlp-%02x%02x%02x", mac[3], mac[4], mac[5]);
-  snprintf(tTelemetry, sizeof(tTelemetry), "%s/%s/telemetry", MQTT_PREFIX, deviceId);
-  snprintf(tStatus,    sizeof(tStatus),    "%s/%s/status",    MQTT_PREFIX, deviceId);
-  snprintf(tInfo,      sizeof(tInfo),      "%s/%s/info",      MQTT_PREFIX, deviceId);
-  Serial.printf("[UPLINK] device %s, link %s, topics %s/%s/...\n",
-                deviceId, linkTag(), MQTT_PREFIX, deviceId);
+  snprintf(deviceId, sizeof(deviceId), "%02X%02X%02X%02X%02X%02X",
+           mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+  snprintf(macStr, sizeof(macStr), "%02X:%02X:%02X:%02X:%02X:%02X",
+           mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+  snprintf(tTelemetry, sizeof(tTelemetry), "%s/%s/%s",        MQTT_PREFIX, MQTT_GROUP, deviceId);
+  snprintf(tStatus,    sizeof(tStatus),    "%s/%s/%s/status", MQTT_PREFIX, MQTT_GROUP, deviceId);
+  Serial.printf("[UPLINK] device %s (MAC %s), link %s, topic %s\n",
+                deviceId, macStr, uplinkLinkTag(), tTelemetry);
 
   Network.onEvent(onNetEvent);
   if (mode != LINK_WIFI) WiFi.mode(WIFI_OFF);
@@ -321,19 +371,8 @@ void uplinkService() {
   if (!mqttConnected || (now - last) < interval) return;
   last = now;
 
-  // UTC timestamp once NTP has synced, otherwise main.cpp falls back to the RTC
-  char ts[24];
-  const char* tsp = nullptr;
-  time_t t = time(nullptr);
-  if (t > 1700000000) {
-    struct tm g;
-    gmtime_r(&t, &g);
-    strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%SZ", &g);
-    tsp = ts;
-  }
-
-  static char json[1024];
-  size_t n = buildTelemetryJson(json, sizeof(json), ++seq, linkTag(), tsp);
+  static char json[2048];
+  size_t n = buildTelemetryJson(json, sizeof(json), ++seq);
   int id = esp_mqtt_client_publish(mqtt, tTelemetry, json, n, 1, 0);
   if (id >= 0) published++; else failed++;
 }
@@ -341,8 +380,8 @@ void uplinkService() {
 void uplinkPrintStatus() {
   static const char* gsmNames[] = { "off", "starting", "pwrkey", "booting",
                                     "registering", "data", "FAILED" };
-  Serial.printf("device %s | link %s | IP %s | ", deviceId, linkTag(),
-                haveIp ? localIp().c_str() : "none");
+  Serial.printf("device %s | link %s | IP %s | ", deviceId, uplinkLinkTag(),
+                haveIp ? uplinkIp().c_str() : "none");
   if (linkMode == LINK_GSM) Serial.printf("modem %s | ", gsmNames[gsm]);
   if (linkMode != LINK_ETH) Serial.printf("signal %d dBm | ", signalDbm());
   Serial.printf("mqtt %s | sent %lu, failed %lu | topic %s\n",
