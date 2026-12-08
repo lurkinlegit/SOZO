@@ -9,10 +9,12 @@
 //  Only the selected link is started. Once it has an IP address, the same
 //  MQTT client (esp-mqtt) connects and publishes.
 //
-//  Topics  (<prefix>/<group> from secrets.h, <deviceID> = 12-hex MAC):
-//    <prefix>/<group>/<deviceID>          QoS1           telemetry (10 s, GSM 60 s)
-//    <prefix>/<group>/<deviceID>/status   QoS1 retained  "online" / "offline" (last will)
-//  e.g.  Org_sozo/Ficus_GW/A0B1C2A1678C
+//  One topic per board  (<prefix>/<group> from secrets.h, <deviceID> = MAC,
+//  12 lowercase hex digits):
+//    <prefix>/<group>/<deviceID>      QoS1, not retained, every 10 s (GSM 60 s)
+//  e.g.  Org_sozo/Ficus-GW/98c377a1678c
+//  No status / last-will topic: the back-end treats a board as offline when no
+//  message has arrived for 3 publish intervals (30 s, GSM 180 s).
 // =============================================================================
 #pragma once
 #include <Arduino.h>
@@ -28,14 +30,15 @@ void        uplinkPrintStatus();         // serial "mqtt" command
 void        uplinkModemCmd(const char* at);  // serial "at ..." command (GSM only)
 
 // Identity / link details used in the telemetry message
-const char* uplinkDeviceId();            // "A0B1C2A1678C"
-const char* uplinkMac();                 // "A0:B1:C2:A1:67:8C"
+const char* uplinkDeviceId();            // "98c377a1678c"
+const char* uplinkMac();                 // "98:c3:77:a1:67:8c"
 const char* uplinkLinkTag();             // "eth" / "wifi" / "gsm"
 String      uplinkIp();                  // "" until the link has an address
 const char* uplinkImei();                // GSM only, "" otherwise
 const char* uplinkSimId();               // SIM ICCID, GSM only, "" otherwise
 int         uplinkSigQ();                // 0..31, 99 = unknown / not applicable
 const char* uplinkLocation();            // from secrets.h (DEVICE_LOCATION)
+const char* uplinkDeviceName();          // from secrets.h (DEVICE_NAME)
 const char* uplinkDeviceType();          // from secrets.h (DEVICE_TYPE)
 
 // Implemented in main.cpp: writes the telemetry JSON into buf, returns length.

@@ -149,30 +149,42 @@ static bool rtcSet(int Y, int M, int D, int h, int m, int s) {
   return Wire.endTransmission() == 0;
 }
 
-// RTC time as ISO 8601 UTC ("2026-12-08T08:15:00Z") for the telemetry "ts".
-// Returns false (out = "") if there is no RTC, its oscillator stopped (OSF),
-// or it was never set (year before 2025) - the back-end then gets ts = "".
-static bool rtcReadIso(char* out, size_t n) {
-  out[0] = 0;
-  if (!io.rtcOk) return false;
-  Wire.beginTransmission(RTC_ADDR);
-  Wire.write(0x0F);                                   // status register
-  if (Wire.endTransmission(false) != 0) return false;
-  if (Wire.requestFrom((int)RTC_ADDR, 1) != 1) return false;
-  if (Wire.read() & 0x80) return false;               // OSF: time not valid
+// Days since 1970-01-01 for a civil date (UTC). H. Hinnant's algorithm.
+static int32_t daysFromCivil(int y, unsigned m, unsigned d) {
+  y -= m <= 2;
+  const int era = (y >= 0 ? y : y - 399) / 400;
+  const unsigned yoe = (unsigned)(y - era * 400);
+  const unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+  const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  return era * 146097 + (int32_t)doe - 719468;
+}
 
-  Wire.beginTransmission(RTC_ADDR);
-  Wire.write(0x00);
-  if (Wire.endTransmission(false) != 0) return false;
-  if (Wire.requestFrom((int)RTC_ADDR, 7) != 7) return false;
-  uint8_t r[7];
-  for (int i = 0; i < 7; i++) r[i] = Wire.read();
-  int year = 2000 + bcd2dec(r[6]);
-  if (year < 2025) return false;                      // never set
-  snprintf(out, n, "%04d-%02u-%02uT%02u:%02u:%02uZ", year,
-           bcd2dec(r[5] & 0x1F), bcd2dec(r[4] & 0x3F),
-           bcd2dec(r[2] & 0x3F), bcd2dec(r[1] & 0x7F), bcd2dec(r[0] & 0x7F));
-  return true;
+// RTC time as Unix seconds (UTC) for the telemetry "timestamp".
+// Returns 0 if there is no RTC, its oscillator stopped (OSF) or it was never
+// set (year before 2025). Then the NTP clock is used if it has synced.
+static uint32_t rtcReadEpoch() {
+  if (io.rtcOk) {
+    Wire.beginTransmission(RTC_ADDR);
+    Wire.write(0x0F);                                 // status register
+    bool ok = Wire.endTransmission(false) == 0 && Wire.requestFrom((int)RTC_ADDR, 1) == 1
+              && !(Wire.read() & 0x80);               // OSF clear = time valid
+    if (ok) {
+      Wire.beginTransmission(RTC_ADDR);
+      Wire.write(0x00);
+      if (Wire.endTransmission(false) == 0 && Wire.requestFrom((int)RTC_ADDR, 7) == 7) {
+        uint8_t r[7];
+        for (int i = 0; i < 7; i++) r[i] = Wire.read();
+        int year = 2000 + bcd2dec(r[6]);
+        if (year >= 2025) {
+          int32_t days = daysFromCivil(year, bcd2dec(r[5] & 0x1F), bcd2dec(r[4] & 0x3F));
+          return (uint32_t)days * 86400UL + bcd2dec(r[2] & 0x3F) * 3600UL
+                 + bcd2dec(r[1] & 0x7F) * 60UL + bcd2dec(r[0] & 0x7F);
+        }
+      }
+    }
+  }
+  time_t t = time(nullptr);                           // fallback: NTP clock
+  return (t > 1735689600) ? (uint32_t)t : 0;
 }
 
 // Keep the RTC on UTC from internet time (NTP is started by the uplink once
@@ -213,6 +225,14 @@ static bool setDO(uint8_t idx /*0..7*/, bool on) {
 
 static void setAllDO(bool on) {
   for (uint8_t i = 0; i < 8; i++) setDO(i, on);
+}
+
+// ---- Relay test mode: DOn follows DIn ----
+static bool doMirror = DO_MIRROR_DI_DEFAULT;
+
+static void mirrorAllDO() {                    // copy all 8 DI states to the relays
+  if (!doMirror || !io.doOk) return;
+  for (uint8_t i = 0; i < 8; i++) setDO(i, io.di[i]);
 }
 
 // ----------------------------------------------------------------------------
@@ -258,9 +278,10 @@ static void serviceDigitalInputs(bool force) {
       if (rawBit) { diStable |= (1 << i); io.diCount[i]++; }
       else        { diStable &= ~(1 << i); }
       io.di[i] = rawBit;
+      bool mirrored = doMirror && setDO(i, rawBit);   // test mode: DOn follows DIn
       if (!jsonMode)
-        Serial.printf("[DI] DI%u -> %s  (count %lu)\n", i + 1, rawBit ? "ON" : "OFF",
-                      (unsigned long)io.diCount[i]);
+        Serial.printf("[DI] DI%u -> %s  (count %lu)%s\n", i + 1, rawBit ? "ON" : "OFF",
+                      (unsigned long)io.diCount[i], mirrored ? (rawBit ? "  -> DO ON" : "  -> DO OFF") : "");
     }
   }
   diLastRaw = logical;
@@ -362,56 +383,29 @@ static void jadd(char* buf, size_t len, size_t& o, const char* fmt, ...) {
 }
 
 // Shared by the serial "json" report and the MQTT telemetry message.
-// Telemetry payload (Ficus-GW format) - shared by the serial "json" report and
-// MQTT. This is the contract with the back-end: see README section 9.
-// Any change to field names or structure => bump TELEMETRY_SCHEMA.
-#define TELEMETRY_SCHEMA 1
-
+// Telemetry payload - FIXED format agreed with the back-end database. Key order
+// matters to the parser: do not reorder, rename or add keys without agreement.
+//   {"location":"Pune","name":"sozo","deviceID":"98c377a1678c","type":"Ficus-GW",
+//    "timestamp":1796730038,"ip":"192.168.1.43","mac":"98:c3:77:a1:67:8c",
+//    "imei":"","simnumber":"","sigQ":"","modbus":[{}],
+//    "AI1":12.00,...,"AI8":0.00,"DI1":0,...,"DI8":0,"DO1":0,...,"DO8":0}
+// AIn = loop current in mA. DIn / DOn = 0 or 1. timestamp = Unix seconds, UTC,
+// from the RTC (0 = time not set yet). imei / simnumber are read from the modem
+// in GSM mode, "" otherwise. sigQ and modbus are placeholders for now.
 size_t buildTelemetryJson(char* buf, size_t len, uint32_t seq) {
+  (void)seq;                                         // msgCounter not in this format
   size_t o = 0;
-  char ts[24];
-  rtcReadIso(ts, sizeof(ts));                         // "" if RTC not valid
-
-  // ---- identity + link
   jadd(buf, len, o,
-       "{\"schema\":%d,\"location\":{\"name\":\"%s\"},\"deviceID\":\"%s\",\"type\":\"%s\","
-       "\"fw\":\"%s\",\"ip\":\"%s\",\"mac\":\"%s\",\"imei\":\"%s\",\"simnumber\":\"%s\","
-       "\"link\":\"%s\",\"sigQ\":%d,\"ts\":\"%s\",\"seq\":%lu,\"uptime_s\":%lu,",
-       TELEMETRY_SCHEMA, uplinkLocation(), uplinkDeviceId(), uplinkDeviceType(),
-       FW_VERSION, uplinkIp().c_str(), uplinkMac(), uplinkImei(), uplinkSimId(),
-       uplinkLinkTag(), uplinkSigQ(), ts, (unsigned long)seq, (unsigned long)(millis() / 1000));
-
-  // ---- modbus: RS485 reading not implemented yet -> empty list
-  jadd(buf, len, o, "\"modbus\":[],");
-
-  // ---- Analog: [{"ch":"AI1","value":50.00,"unit":"%","mA":12.00,"status":"OK"}, ...]
-  jadd(buf, len, o, "\"Analog\":[");
-  for (uint8_t i = 0; i < 8; i++) {
-    const AiChannelCfg& c = AI_CFG[i];
-    const AiReading& r = io.ai[i];
-    jadd(buf, len, o, "%s{\"ch\":\"%s\",", i ? "," : "", c.name);
-    if (r.status == AI_OPEN || r.status == AI_OFF) jadd(buf, len, o, "\"value\":null");
-    else                                          jadd(buf, len, o, "\"value\":%.2f", r.value);
-    jadd(buf, len, o, ",\"unit\":\"%s\"", c.mode == AI_MODE_RAW ? "counts" : c.unit);
-    if (c.mode == AI_MODE_4_20MA || c.mode == AI_MODE_0_20MA)
-      jadd(buf, len, o, ",\"mA\":%.2f", r.mA);
-    else if (c.mode == AI_MODE_VOLTAGE)
-      jadd(buf, len, o, ",\"V\":%.3f", r.volts);
-    jadd(buf, len, o, ",\"status\":\"%s\"}", r.status == AI_OFF ? "DISABLED" : aiStatusStr(r.status));
-  }
-
-  // ---- Digital_in: [{"ch":"DI1","state":1,"count":42}, ...]
-  jadd(buf, len, o, "],\"Digital_in\":[");
-  for (uint8_t i = 0; i < 8; i++)
-    jadd(buf, len, o, "%s{\"ch\":\"DI%u\",\"state\":%u,\"count\":%lu}", i ? "," : "", i + 1,
-         io.di[i] ? 1 : 0, (unsigned long)io.diCount[i]);
-
-  // ---- Digital_out: [{"ch":"DO1","state":0}, ...]
-  jadd(buf, len, o, "],\"Digital_out\":[");
-  for (uint8_t i = 0; i < 8; i++)
-    jadd(buf, len, o, "%s{\"ch\":\"DO%u\",\"state\":%u}", i ? "," : "", i + 1, io.doState[i] ? 1 : 0);
-
-  jadd(buf, len, o, "]}");
+       "{\"location\":\"%s\",\"name\":\"%s\",\"deviceID\":\"%s\",\"type\":\"%s\","
+       "\"timestamp\":%lu,\"ip\":\"%s\",\"mac\":\"%s\",\"imei\":\"%s\",\"simnumber\":\"%s\","
+       "\"sigQ\":\"\",\"modbus\":[{}]",
+       uplinkLocation(), uplinkDeviceName(), uplinkDeviceId(), uplinkDeviceType(),
+       (unsigned long)rtcReadEpoch(), uplinkIp().c_str(), uplinkMac(),
+       uplinkImei(), uplinkSimId());
+  for (uint8_t i = 0; i < 8; i++) jadd(buf, len, o, ",\"AI%u\":%.2f", i + 1, io.ai[i].mA);
+  for (uint8_t i = 0; i < 8; i++) jadd(buf, len, o, ",\"DI%u\":%u", i + 1, io.di[i] ? 1 : 0);
+  for (uint8_t i = 0; i < 8; i++) jadd(buf, len, o, ",\"DO%u\":%u", i + 1, io.doState[i] ? 1 : 0);
+  jadd(buf, len, o, "}");
   return o;
 }
 
@@ -445,6 +439,7 @@ static void printHelp() {
     "  rate <ms>             report period (100..60000)\n"
     "  do <1-8> <0|1>        switch a relay\n"
     "  doall <0|1>           switch all relays\n"
+    "  mirror <0|1>          relay test mode: DOn follows DIn (now overrides 'do')\n"
     "  reset                 clear DI pulse counters\n"
     "  scan                  I2C bus scan\n"
     "  time                  read RTC\n"
@@ -464,9 +459,15 @@ static void handleCommand(char* line) {
     printMs = a; Serial.printf("OK rate %d ms\n", a);
   }
   else if (sscanf(line, "do %d %d", &a, &b) == 2 && a >= 1 && a <= 8) {
+    if (doMirror) Serial.println(F("note: mirror mode is ON - DI changes will override this"));
     Serial.println(setDO(a - 1, b != 0) ? "OK" : "ERR (DO expander not available)");
   }
   else if (sscanf(line, "doall %d", &a) == 1) { setAllDO(a != 0); Serial.println(F("OK")); }
+  else if (sscanf(line, "mirror %d", &a) == 1) {
+    doMirror = (a != 0);
+    if (doMirror) mirrorAllDO();
+    Serial.printf("OK relay test mode %s\n", doMirror ? "ON (DOn follows DIn)" : "OFF");
+  }
   else if (!strcmp(line, "reset")) { memset(io.diCount, 0, sizeof(io.diCount)); Serial.println(F("OK counters cleared")); }
   else if (!strcmp(line, "scan"))  i2cScan();
   else if (!strcmp(line, "time")) {
@@ -596,6 +597,10 @@ void setup() {
   i2cScan();
 
   setupExpanders();
+  if (doMirror) {
+    mirrorAllDO();
+    Serial.println(F("[DO] relay test mode ON: DO1..DO8 follow DI1..DI8 ('mirror 0' to stop)"));
+  }
   setupAdc();
 
   io.rtcOk = i2cPresent(RTC_ADDR) && rtcRead(io.timestamp);

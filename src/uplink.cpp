@@ -17,10 +17,13 @@
 #define GSM_PIN  ""
 #endif
 #ifndef MQTT_GROUP
-#define MQTT_GROUP       "Ficus_GW"
+#define MQTT_GROUP       "Ficus-GW"
+#endif
+#ifndef DEVICE_NAME
+#define DEVICE_NAME      "sozo"
 #endif
 #ifndef DEVICE_LOCATION
-#define DEVICE_LOCATION  "sozo"
+#define DEVICE_LOCATION  "Pune"
 #endif
 #ifndef DEVICE_TYPE
 #define DEVICE_TYPE      "Ficus-GW"
@@ -36,9 +39,9 @@
 //  State
 // ----------------------------------------------------------------------------
 static LinkMode   linkMode = LINK_ETH;
-static char       deviceId[16];         // "A0B1C2A1678C"
-static char       macStr[20];           // "A0:B1:C2:A1:67:8C"
-static char       tTelemetry[128], tStatus[128];
+static char       deviceId[16];         // "98c377a1678c"
+static char       macStr[20];           // "98:c3:77:a1:67:8c"
+static char       tTelemetry[128];      // Org_sozo/Ficus_GW/<deviceID>
 
 static esp_mqtt_client_handle_t mqtt = nullptr;
 static volatile bool mqttConnected = false;
@@ -99,19 +102,12 @@ const char* uplinkMac()        { return macStr; }
 const char* uplinkImei()       { return gsmImei; }
 const char* uplinkSimId()      { return gsmIccid; }
 const char* uplinkLocation()   { return DEVICE_LOCATION; }
+const char* uplinkDeviceName() { return DEVICE_NAME; }
 const char* uplinkDeviceType() { return DEVICE_TYPE; }
 
 // ----------------------------------------------------------------------------
 //  MQTT (same for all three links)
 // ----------------------------------------------------------------------------
-static void publishOnline() {
-  char msg[160];
-  snprintf(msg, sizeof(msg),
-           "{\"state\":\"online\",\"deviceID\":\"%s\",\"link\":\"%s\",\"fw\":\"%s\"}",
-           deviceId, uplinkLinkTag(), FW_VERSION);
-  esp_mqtt_client_publish(mqtt, tStatus, msg, 0, 1, 1);
-}
-
 // Runs in the esp-mqtt task - keep it short.
 static void onMqttEvent(void*, esp_event_base_t, int32_t id, void* data) {
   auto ev = (esp_mqtt_event_handle_t)data;
@@ -119,7 +115,6 @@ static void onMqttEvent(void*, esp_event_base_t, int32_t id, void* data) {
     case MQTT_EVENT_CONNECTED:
       mqttConnected = true;
       Serial.printf("[MQTT] connected as %s over %s\n", deviceId, uplinkLinkTag());
-      publishOnline();
       break;
     case MQTT_EVENT_DISCONNECTED:
       mqttConnected = false;
@@ -140,21 +135,16 @@ static void onMqttEvent(void*, esp_event_base_t, int32_t id, void* data) {
 static void startMqtt() {
   if (mqttStarted) return;
 
-  static char lwt[96];
-  snprintf(lwt, sizeof(lwt), "{\"state\":\"offline\",\"deviceID\":\"%s\"}", deviceId);
   esp_mqtt_client_config_t cfg = {};
   cfg.broker.address.uri                  = MQTT_URI;
   cfg.credentials.username                = MQTT_USER;
   cfg.credentials.authentication.password = MQTT_PASS;
   cfg.credentials.client_id               = deviceId;
   cfg.session.keepalive                   = 60;
-  cfg.session.last_will.topic             = tStatus;
-  cfg.session.last_will.msg               = lwt;
-  cfg.session.last_will.qos               = 1;
-  cfg.session.last_will.retain            = 1;
   cfg.network.reconnect_timeout_ms        = 5000;
-  cfg.buffer.size                         = 3072;   // telemetry is ~1.5 KB
-  cfg.buffer.out_size                     = 3072;
+  cfg.network.timeout_ms                  = 20000;  // weak WiFi / GSM: allow slow writes
+  cfg.buffer.size                         = 2048;   // telemetry is ~0.45 KB
+  cfg.buffer.out_size                     = 2048;
 
   mqtt = esp_mqtt_client_init(&cfg);
   if (!mqtt) { Serial.println(F("[MQTT] init failed")); return; }
@@ -211,6 +201,7 @@ static void startEthernet() {
 // ----------------------------------------------------------------------------
 static void startWiFi() {
   WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);        // no modem power-save: avoids send timeouts (errno 119)
   WiFi.setAutoReconnect(true);
   WiFi.begin(WIFI_SSID, WIFI_PASS);
   Serial.printf("[WIFI] connecting to \"%s\" ...\n", WIFI_SSID);
@@ -343,12 +334,11 @@ void uplinkBegin(LinkMode mode) {
 
   uint8_t mac[6];
   esp_read_mac(mac, ESP_MAC_WIFI_STA);
-  snprintf(deviceId, sizeof(deviceId), "%02X%02X%02X%02X%02X%02X",
+  snprintf(deviceId, sizeof(deviceId), "%02x%02x%02x%02x%02x%02x",
            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-  snprintf(macStr, sizeof(macStr), "%02X:%02X:%02X:%02X:%02X:%02X",
+  snprintf(macStr, sizeof(macStr), "%02x:%02x:%02x:%02x:%02x:%02x",
            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
   snprintf(tTelemetry, sizeof(tTelemetry), "%s/%s/%s",        MQTT_PREFIX, MQTT_GROUP, deviceId);
-  snprintf(tStatus,    sizeof(tStatus),    "%s/%s/%s/status", MQTT_PREFIX, MQTT_GROUP, deviceId);
   Serial.printf("[UPLINK] device %s (MAC %s), link %s, topic %s\n",
                 deviceId, macStr, uplinkLinkTag(), tTelemetry);
 
