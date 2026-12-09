@@ -27,6 +27,7 @@
 #include "tca6408.h"
 #include "mode_select.h"
 #include "uplink.h"
+#include "modbus_rtu.h"
 #include <stdarg.h>
 #include <time.h>
 
@@ -387,21 +388,29 @@ static void jadd(char* buf, size_t len, size_t& o, const char* fmt, ...) {
 // matters to the parser: do not reorder, rename or add keys without agreement.
 //   {"location":"Pune","name":"sozo","deviceID":"98c377a1678c","type":"Ficus-GW",
 //    "timestamp":1796730038,"ip":"192.168.1.43","mac":"98:c3:77:a1:67:8c",
-//    "imei":"","simnumber":"","sigQ":"","modbus":[{}],
+//    "imei":"","simnumber":"","sigQ":"","modbus":[{"id":1,"40100":230.12,...}],
 //    "AI1":12.00,...,"AI8":0.00,"DI1":0,...,"DI8":0,"DO1":0,...,"DO8":0}
 // AIn = loop current in mA. DIn / DOn = 0 or 1. timestamp = Unix seconds, UTC,
 // from the RTC (0 = time not set yet). imei / simnumber are read from the modem
-// in GSM mode, "" otherwise. sigQ and modbus are placeholders for now.
+// in GSM mode, "" otherwise. sigQ is a placeholder. modbus = registers in
+// MB_REGS[] (config.h), keyed by register number, null when not read.
 size_t buildTelemetryJson(char* buf, size_t len, uint32_t seq) {
   (void)seq;                                         // msgCounter not in this format
   size_t o = 0;
   jadd(buf, len, o,
        "{\"location\":\"%s\",\"name\":\"%s\",\"deviceID\":\"%s\",\"type\":\"%s\","
        "\"timestamp\":%lu,\"ip\":\"%s\",\"mac\":\"%s\",\"imei\":\"%s\",\"simnumber\":\"%s\","
-       "\"sigQ\":\"\",\"modbus\":[{}]",
+       "\"sigQ\":\"\",\"modbus\":[{\"id\":%u",
        uplinkLocation(), uplinkDeviceName(), uplinkDeviceId(), uplinkDeviceType(),
        (unsigned long)rtcReadEpoch(), uplinkIp().c_str(), uplinkMac(),
-       uplinkImei(), uplinkSimId());
+       uplinkImei(), uplinkSimId(), MB_SLAVE_ID);
+  // modbus: {"id":1,"40100":230.12,...}; null = no valid reply from the device
+  for (uint8_t i = 0; i < MB_REG_COUNT; i++) {
+    float v;
+    if (modbusValue(i, v)) jadd(buf, len, o, ",\"%u\":%.2f", MB_REGS[i].reg, v);
+    else                   jadd(buf, len, o, ",\"%u\":null", MB_REGS[i].reg);
+  }
+  jadd(buf, len, o, "}]");
   for (uint8_t i = 0; i < 8; i++) jadd(buf, len, o, ",\"AI%u\":%.2f", i + 1, io.ai[i].mA);
   for (uint8_t i = 0; i < 8; i++) jadd(buf, len, o, ",\"DI%u\":%u", i + 1, io.di[i] ? 1 : 0);
   for (uint8_t i = 0; i < 8; i++) jadd(buf, len, o, ",\"DO%u\":%u", i + 1, io.doState[i] ? 1 : 0);
@@ -447,7 +456,9 @@ static void printHelp() {
     "  mode                  show link mode\n"
     "  mode <eth|wifi|gsm>   set link mode (same as BOOT button, restarts)\n"
     "  mqtt                  show link / MQTT status\n"
-    "  at <command>          send an AT command to the GSM modem (GSM mode)"));
+    "  at <command>          send an AT command to the GSM modem (GSM mode)\n"
+    "  mb                    Modbus readings and errors\n"
+    "  mbread <id> <reg> <n> read n registers, e.g. mbread 1 40100 4 (shows all formats)"));
 }
 
 static void handleCommand(char* line) {
@@ -480,6 +491,8 @@ static void handleCommand(char* line) {
   }
   else if (!strcmp(line, "mqtt")) uplinkPrintStatus();
   else if (!strncmp(line, "at ", 3)) uplinkModemCmd(line + 3);
+  else if (!strcmp(line, "mb")) modbusPrint();
+  else if (sscanf(line, "mbread %d %d %d", &a, &b, &Y) == 3) modbusReadRaw(a, b, Y);
   else if (!strcmp(line, "mode")) Serial.printf("link mode = %s\n", linkModeName(modeSelectGet()));
   else if (!strncmp(line, "mode ", 5)) {
     for (char* c = line + 5; *c; c++) *c = (char)tolower((unsigned char)*c);
@@ -608,6 +621,7 @@ void setup() {
 
   modeSelectBegin(onLinkModeChanged);
   uplinkBegin(modeSelectGet());
+  modbusBegin();
 
   serviceDigitalInputs(true);
   Serial.println(F("Type 'help' for commands.\n"));
@@ -627,4 +641,5 @@ void loop() {
   modeSelectService();                     // BOOT button + mode LEDs
   uplinkService();                         // MQTT telemetry
   serviceTimeSync();                       // NTP -> RTC (UTC)
+  modbusService();                         // RS485 meter, non-blocking
 }
