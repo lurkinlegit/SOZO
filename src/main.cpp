@@ -28,6 +28,8 @@
 #include "mode_select.h"
 #include "uplink.h"
 #include "modbus_rtu.h"
+#include "settings.h"
+#include "webconfig.h"
 #include <stdarg.h>
 #include <time.h>
 
@@ -403,7 +405,7 @@ size_t buildTelemetryJson(char* buf, size_t len, uint32_t seq) {
        "\"sigQ\":\"\",\"modbus\":[{\"id\":%u",
        uplinkLocation(), uplinkDeviceName(), uplinkDeviceId(), uplinkDeviceType(),
        (unsigned long)rtcReadEpoch(), uplinkIp().c_str(), uplinkMac(),
-       uplinkImei(), uplinkSimId(), MB_SLAVE_ID);
+       uplinkImei(), uplinkSimId(), gSet.mbId);
   // modbus: {"id":1,"40100":230.12,...}; null = no valid reply from the device
   for (uint8_t i = 0; i < MB_REG_COUNT; i++) {
     float v;
@@ -458,7 +460,9 @@ static void printHelp() {
     "  mqtt                  show link / MQTT status\n"
     "  at <command>          send an AT command to the GSM modem (GSM mode)\n"
     "  mb                    Modbus readings and errors\n"
-    "  mbread <id> <reg> <n> read n registers, e.g. mbread 1 40100 4 (shows all formats)"));
+    "  mbread <id> <reg> <n> read n registers, e.g. mbread 1 40100 4 (shows all formats)\n"
+    "  settings              show stored settings (passwords hidden)\n"
+    "  factory               erase stored settings -> secrets.h defaults, restart"));
 }
 
 static void handleCommand(char* line) {
@@ -492,6 +496,12 @@ static void handleCommand(char* line) {
   else if (!strcmp(line, "mqtt")) uplinkPrintStatus();
   else if (!strncmp(line, "at ", 3)) uplinkModemCmd(line + 3);
   else if (!strcmp(line, "mb")) modbusPrint();
+  else if (!strcmp(line, "settings")) { settingsPrint(); Serial.printf("access point: %s\n", webconfigSsid()); }
+  else if (!strcmp(line, "factory")) {
+    settingsFactoryReset();
+    Serial.println(F("settings reset to secrets.h defaults - restarting"));
+    Serial.flush(); delay(200); ESP.restart();
+  }
   else if (sscanf(line, "mbread %d %d %d", &a, &b, &Y) == 3) modbusReadRaw(a, b, Y);
   else if (!strcmp(line, "mode")) Serial.printf("link mode = %s\n", linkModeName(modeSelectGet()));
   else if (!strncmp(line, "mode ", 5)) {
@@ -606,6 +616,8 @@ void setup() {
   digitalWrite(PIN_LED1, LOW);
   digitalWrite(PIN_LED2, LOW);
 
+  settingsLoad();                          // site settings from flash (or secrets.h defaults)
+
   Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL, I2C_FREQ_HZ);
   i2cScan();
 
@@ -620,6 +632,7 @@ void setup() {
   Serial.printf("[RTC] DS3231 : %s %s\n", io.rtcOk ? "OK" : "not found", io.rtcOk ? io.timestamp : "");
 
   modeSelectBegin(onLinkModeChanged);
+  webconfigBegin(modeSelectGet());         // configuration access point + web page
   uplinkBegin(modeSelectGet());
   modbusBegin();
 
@@ -642,4 +655,5 @@ void loop() {
   uplinkService();                         // MQTT telemetry
   serviceTimeSync();                       // NTP -> RTC (UTC)
   modbusService();                         // RS485 meter, non-blocking
+  webconfigService();                      // access point web page
 }

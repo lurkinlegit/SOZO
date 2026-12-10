@@ -1,6 +1,7 @@
 #include "modbus_rtu.h"
 #include "board_pins.h"
 #include "config.h"
+#include "settings.h"
 
 static HardwareSerial& mb = Serial2;            // UART2 (UART1 is the GSM modem)
 
@@ -53,10 +54,10 @@ void modbusBegin() {
   if (!MB_ENABLED) return;
   pinMode(PIN_RS485_DE, OUTPUT);
   digitalWrite(PIN_RS485_DE, LOW);               // receive by default
-  mb.begin(MB_BAUD, MB_SERIAL_CONFIG, PIN_RS485_RX, PIN_RS485_TX);
+  mb.begin(gSet.mbBaud, MB_SERIAL_CONFIG, PIN_RS485_RX, PIN_RS485_TX);
   for (uint8_t i = 0; i < MB_REG_COUNT; i++) { valid[i] = false; lastErr[i] = 1; }
   Serial.printf("[MB] RS485 %u baud, slave %u, %u registers every %u ms\n",
-                MB_BAUD, MB_SLAVE_ID, (unsigned)MB_REG_COUNT, MB_POLL_MS);
+                (unsigned)gSet.mbBaud, gSet.mbId, (unsigned)MB_REG_COUNT, MB_POLL_MS);
 }
 
 void modbusService() {
@@ -67,7 +68,7 @@ void modbusService() {
     case MB_IDLE:
       if (idx == 0 && now - tCycle < MB_POLL_MS) return;   // wait for next cycle
       if (idx == 0) tCycle = now;
-      sendRead(MB_SLAVE_ID, MB_REGS[idx].reg - MB_REG_OFFSET, 2);
+      sendRead(gSet.mbId, MB_REGS[idx].reg - MB_REG_OFFSET, 2);
       rxLen = 0; tStart = millis(); state = MB_WAIT;
       break;
 
@@ -79,7 +80,7 @@ void modbusService() {
         err = 3; done = true;
       } else if (rxLen >= 9) {                                 // normal reply: id 03 04 d0..d3 crc
         uint16_t c = crc16(rx, 7);
-        if (rx[0] != MB_SLAVE_ID || rx[1] != 0x03 || rx[2] != 4 ||
+        if (rx[0] != gSet.mbId || rx[1] != 0x03 || rx[2] != 4 ||
             rx[7] != (c & 0xFF) || rx[8] != (c >> 8)) err = 2;
         else { values[idx] = wordsToFloat(&rx[3]); }
         done = true;
@@ -111,7 +112,7 @@ uint32_t modbusErrCount() { return errCount; }
 
 void modbusPrint() {
   static const char* errName[] = { "OK", "TIMEOUT", "CRC", "EXCEPTION" };
-  Serial.printf("Modbus slave %u @ %u baud | ok %lu, errors %lu\n", MB_SLAVE_ID, MB_BAUD,
+  Serial.printf("Modbus slave %u @ %lu baud | ok %lu, errors %lu\n", gSet.mbId, (unsigned long)gSet.mbBaud,
                 (unsigned long)okCount, (unsigned long)errCount);
   for (uint8_t i = 0; i < MB_REG_COUNT; i++) {
     if (valid[i]) Serial.printf("  %u  %-5s %10.3f %s\n", MB_REGS[i].reg, MB_REGS[i].name,

@@ -25,5 +25,6 @@ void        modeSelectBegin(LinkModeCallback onChange = nullptr);
 void        modeSelectService();                 // call every loop()
 LinkMode    modeSelectGet();                     // committed (active) mode
 bool        modeSelectSet(LinkMode m);           // set + save now (serial command)
+void        modeSelectStore(LinkMode m);         // save only (applied at next boot)
 const char* linkModeName(LinkMode m);
 bool        linkModeFromString(const char* s, LinkMode& out);

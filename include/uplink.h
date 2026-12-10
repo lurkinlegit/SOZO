@@ -37,8 +37,9 @@ String      uplinkIp();                  // "" until the link has an address
 const char* uplinkImei();                // GSM only, "" otherwise
 const char* uplinkSimId();               // SIM ICCID, GSM only, "" otherwise
 int         uplinkSigQ();                // 0..31, 99 = unknown / not applicable
-const char* uplinkLocation();            // from secrets.h (DEVICE_LOCATION)
-const char* uplinkDeviceName();          // from secrets.h (DEVICE_NAME)
+const char* uplinkLocation();            // from settings (location)
+const char* uplinkDeviceName();          // from settings (name)
+bool        uplinkMqttConnected();
 const char* uplinkDeviceType();          // from secrets.h (DEVICE_TYPE)
 
 // Implemented in main.cpp: writes the telemetry JSON into buf, returns length.

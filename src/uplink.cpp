@@ -8,6 +8,7 @@
 #include "mqtt_client.h"
 #include "board_pins.h"
 #include "secrets.h"
+#include "settings.h"
 
 // Older secrets.h files may not have the GSM lines yet
 #ifndef GSM_APN
@@ -29,8 +30,12 @@
 #define DEVICE_TYPE      "Ficus-GW"
 #endif
 
-// ---- GSM timing (check against the Neoway N706 hardware guide) ----
-#define GSM_PWRKEY_MS      1200     // PWRKEY press length to switch the modem on
+// ---- GSM timing ----
+// Neoway Cat.1 modules (N58 guide; confirm in the N706 hardware guide): PWRKEY_N
+// low for > 1.8 s and < 3 s switches the module on; AT works ~5 s later.
+// (A low pulse > 2 s while running switches it OFF, so we only press it when
+// the modem does not answer AT.)
+#define GSM_PWRKEY_MS      2000     // PWRKEY press length to switch the modem on
 #define GSM_BOOT_MS        10000    // wait after power-on before talking to it
 #define GSM_ATTACH_MS      120000   // max wait for network registration
 #define GSM_BAUD           115200
@@ -101,8 +106,9 @@ const char* uplinkDeviceId()   { return deviceId; }
 const char* uplinkMac()        { return macStr; }
 const char* uplinkImei()       { return gsmImei; }
 const char* uplinkSimId()      { return gsmIccid; }
-const char* uplinkLocation()   { return DEVICE_LOCATION; }
-const char* uplinkDeviceName() { return DEVICE_NAME; }
+const char* uplinkLocation()   { return gSet.location; }
+const char* uplinkDeviceName() { return gSet.name; }
+bool        uplinkMqttConnected() { return mqttConnected; }
 const char* uplinkDeviceType() { return DEVICE_TYPE; }
 
 // ----------------------------------------------------------------------------
@@ -136,9 +142,9 @@ static void startMqtt() {
   if (mqttStarted) return;
 
   esp_mqtt_client_config_t cfg = {};
-  cfg.broker.address.uri                  = MQTT_URI;
-  cfg.credentials.username                = MQTT_USER;
-  cfg.credentials.authentication.password = MQTT_PASS;
+  cfg.broker.address.uri                  = gSet.mqttUri;
+  cfg.credentials.username                = gSet.mqttUser;
+  cfg.credentials.authentication.password = gSet.mqttPass;
   cfg.credentials.client_id               = deviceId;
   cfg.session.keepalive                   = 60;
   cfg.network.reconnect_timeout_ms        = 5000;
@@ -151,7 +157,7 @@ static void startMqtt() {
   esp_mqtt_client_register_event(mqtt, MQTT_EVENT_ANY, onMqttEvent, nullptr);
   esp_mqtt_client_start(mqtt);
   mqttStarted = true;
-  Serial.printf("[MQTT] connecting to %s ...\n", MQTT_URI);
+  Serial.printf("[MQTT] connecting to %s ...\n", gSet.mqttUri);
 }
 
 static void onGotIp(const char* who) {
@@ -200,11 +206,11 @@ static void startEthernet() {
 //  WiFi
 // ----------------------------------------------------------------------------
 static void startWiFi() {
-  WiFi.mode(WIFI_STA);
+  WiFi.mode(WIFI_AP_STA);      // station + the configuration access point
   WiFi.setSleep(false);        // no modem power-save: avoids send timeouts (errno 119)
   WiFi.setAutoReconnect(true);
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
-  Serial.printf("[WIFI] connecting to \"%s\" ...\n", WIFI_SSID);
+  WiFi.begin(gSet.wifiSsid, gSet.wifiPass);
+  Serial.printf("[WIFI] connecting to \"%s\" ...\n", gSet.wifiSsid);
 }
 
 // ----------------------------------------------------------------------------
@@ -246,8 +252,8 @@ static void gsmDiagnostics() {
 }
 
 static void pppConfigure() {             // re-applied before every PPP.begin()
-  PPP.setApn(GSM_APN);
-  if (strlen(GSM_PIN)) PPP.setPin(GSM_PIN);
+  PPP.setApn(gSet.apn);
+  if (strlen(gSet.simPin)) PPP.setPin(gSet.simPin);
   PPP.setPins(PIN_GSM_TXD, PIN_GSM_RXD);   // no RTS/CTS on this board
 }
 
@@ -257,8 +263,8 @@ static void startGsm() {
   digitalWrite(PIN_GSM_PWRKEY, LOW);    // GPIO HIGH = key pressed (via transistor)
   digitalWrite(PIN_GSM_RESET, LOW);     // GPIO HIGH = reset asserted (via transistor)
 
-  if (strlen(GSM_APN) == 0)
-    Serial.println(F("[GSM] WARNING: GSM_APN is empty in secrets.h"));
+  if (strlen(gSet.apn) == 0)
+    Serial.println(F("[GSM] WARNING: APN is empty - set it on the web page"));
 
   // The modem may still be on from before an ESP restart: try it first,
   // and only press PWRKEY if it does not answer (PWRKEY toggles on/off).
@@ -343,7 +349,8 @@ void uplinkBegin(LinkMode mode) {
                 deviceId, macStr, uplinkLinkTag(), tTelemetry);
 
   Network.onEvent(onNetEvent);
-  if (mode != LINK_WIFI) WiFi.mode(WIFI_OFF);
+  // WiFi radio: the configuration AP is started by webconfigBegin(); in WIFI
+  // mode startWiFi() adds the station alongside it.
 
   switch (mode) {
     case LINK_ETH:  startEthernet(); break;

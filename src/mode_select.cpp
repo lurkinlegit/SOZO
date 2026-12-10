@@ -16,6 +16,7 @@ static LinkMode  pending = LINK_ETH;    // shown on LEDs while choosing
 static bool      isPending = false;
 static uint32_t  lastPressMs = 0;
 
+// button debounce state
 static bool      btnStable = true;      // true = released (pull-up)
 static bool      btnLast   = true;
 static uint32_t  btnChangeMs = 0;
@@ -68,6 +69,8 @@ void modeSelectBegin(LinkModeCallback onChange) {
 }
 
 LinkMode modeSelectGet() { return active; }
+
+void modeSelectStore(LinkMode m) { if (m <= LINK_GSM) save(m); }
 
 bool modeSelectSet(LinkMode m) {
   if (m > LINK_GSM) return false;
