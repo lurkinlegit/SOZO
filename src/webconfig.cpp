@@ -18,6 +18,7 @@
 //    POST /api/logout
 //    GET  /api/settings   current settings, no passwords    (login)
 //    POST /api/settings   save -> restart in 3 s            (login)
+//    GET  /api/wifi       scan nearby WiFi networks (~2 s)  (login)
 // =============================================================================
 
 static WebServer web(80);
@@ -158,6 +159,60 @@ static void apiSettingsGet() {
   sendJson(200, j);
 }
 
+// Nearby WiFi networks for the SSID dropdown - one request, answered after the scan:
+//   GET /api/wifi -> {"status":"done","networks":[{"ssid":"office","rssi":-52,"secure":true}, ...]}
+// The scan takes ~2 s. Two things make it fail on the real board, both handled here:
+//  - while the station is still trying to join a network (wrong/absent SSID - typical
+//    when you are on this page to fix it) the WiFi driver refuses to scan, so the
+//    connect attempt is paused during the scan and restarted afterwards;
+//  - the radio leaves the AP channel while scanning, so the phone loses packets for a
+//    moment. With one request the TCP connection rides this out (no polling to break).
+// Same name seen from several access points is listed once (strongest signal).
+static void apiWifi() {
+  if (!loggedIn()) { sendError(401, "Login required"); return; }
+
+  if (!(WiFi.getMode() & WIFI_MODE_STA)) WiFi.enableSTA(true);    // scanning needs the station
+  bool pauseJoin = modeSelectGet() == LINK_WIFI && !WiFi.isConnected();
+  if (pauseJoin) { WiFi.disconnect(false, false); delay(100); }    // stop "connecting" state
+
+  WiFi.scanDelete();
+  int n = WiFi.scanNetworks(false /*blocking*/, false /*no hidden*/, false /*active*/, 150 /*ms/channel*/);
+  if (n < 0) {                                                     // one retry
+    delay(300);
+    n = WiFi.scanNetworks(false, false, false, 150);
+  }
+  if (pauseJoin && gSet.wifiSsid[0]) WiFi.begin(gSet.wifiSsid, gSet.wifiPass);   // resume joining
+  Serial.printf("[WEB] WiFi scan: %d networks\n", n);
+  if (n < 0) { sendError(503, "WiFi scan failed - press Scan again"); return; }
+
+  // pick the strongest entry per SSID, then sort by signal
+  int idx[32];
+  int cnt = 0;
+  for (int i = 0; i < n && i < 64; i++) {
+    String ss = WiFi.SSID(i);
+    if (ss.length() == 0) continue;                              // hidden networks
+    int dup = -1;
+    for (int k = 0; k < cnt; k++) if (WiFi.SSID(idx[k]) == ss) { dup = k; break; }
+    if (dup >= 0) { if (WiFi.RSSI(i) > WiFi.RSSI(idx[dup])) idx[dup] = i; continue; }
+    if (cnt < 32) idx[cnt++] = i;
+  }
+  for (int a = 1; a < cnt; a++)                                  // insertion sort, strongest first
+    for (int b = a; b > 0 && WiFi.RSSI(idx[b]) > WiFi.RSSI(idx[b - 1]); b--) {
+      int t = idx[b]; idx[b] = idx[b - 1]; idx[b - 1] = t;
+    }
+
+  String j = "{\"status\":\"done\",\"networks\":[";
+  for (int k = 0; k < cnt; k++) {
+    int i = idx[k];
+    if (k) j += ",";
+    j += "{\"ssid\":\"" + jsonEsc(WiFi.SSID(i).c_str()) + "\",\"rssi\":" + String(WiFi.RSSI(i)) +
+         ",\"secure\":" + (WiFi.encryptionType(i) == WIFI_AUTH_OPEN ? "false" : "true") + "}";
+  }
+  j += "]}";
+  WiFi.scanDelete();                                             // free the result memory
+  sendJson(200, j);
+}
+
 // Copy a form field into a settings buffer. Empty password fields keep the old value.
 static void take(const char* name, char* dst, size_t n, bool isSecret) {
   if (!web.hasArg(name)) return;
@@ -249,6 +304,7 @@ void webconfigBegin(LinkMode mode) {
   web.on("/api/logout",   HTTP_POST, apiLogout);
   web.on("/api/settings", HTTP_GET,  apiSettingsGet);
   web.on("/api/settings", HTTP_POST, apiSettingsPost);
+  web.on("/api/wifi",     HTTP_GET,  apiWifi);
   web.onNotFound(handleOther);
   web.begin();
 
