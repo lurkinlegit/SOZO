@@ -4,10 +4,12 @@
 //  The link is chosen by link mode (BOOT button / "mode" command):
 //    ETH  : W5500 on HSPI (CLK 15, MISO 7, MOSI 6, CS 16, INT 5, RST 4), DHCP
 //    WIFI : station mode, SSID/password from secrets.h
-//    GSM  : Neoway N706 on UART1 (TX 2, RX 1), PWRKEY GPIO13, PPP data call,
-//           APN from secrets.h
-//  Only the selected link is started. Once it has an IP address, the same
-//  MQTT client (esp-mqtt) connects and publishes.
+//    GSM  : Neoway N706 on UART1 (TX IO1, RX IO2), PWRKEY GPIO13. The modem's
+//           own internet (AT+XIIC) and MQTT client (AT+MQTT...) are used,
+//           driven by AT commands from a "gsm" task. APN from settings.
+//  Only the selected link is started. Ethernet / WiFi: once there is an IP
+//  address, the ESP32's MQTT client (esp-mqtt) connects and publishes.
+//  GSM: the gsm task logs the modem in and publishes with AT+MQTTPUBS.
 //
 //  One topic per board  (<prefix>/<group> from secrets.h, <deviceID> = MAC,
 //  12 lowercase hex digits):
@@ -28,6 +30,7 @@ void        uplinkBegin(LinkMode mode);  // call once in setup()
 void        uplinkService();             // call every loop()
 void        uplinkPrintStatus();         // serial "mqtt" command
 void        uplinkModemCmd(const char* at);  // serial "at ..." command (GSM only)
+void        uplinkGsmProbe();                // serial "gsmprobe": AT on both pin orders, all bauds
 
 // Identity / link details used in the telemetry message
 const char* uplinkDeviceId();            // "98c377a1678c"
@@ -43,4 +46,6 @@ bool        uplinkMqttConnected();
 const char* uplinkDeviceType();          // from secrets.h (DEVICE_TYPE)
 
 // Implemented in main.cpp: writes the telemetry JSON into buf, returns length.
+#define TELEMETRY_MAX     3072           // payload buffer (64 Modbus values fit)
 size_t buildTelemetryJson(char* buf, size_t len, uint32_t seq);
+size_t buildAiScaledJson(char* buf, size_t len);   // web Status page only (main.cpp)

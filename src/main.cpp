@@ -16,6 +16,18 @@
 //
 //  Serial commands (type + Enter):  help | table | json | rate <ms> |
 //    do <1-8> <0|1> | doall <0|1> | scan | reset | time | settime YYYY-MM-DD HH:MM:SS
+//
+//  FreeRTOS tasks (who runs what):
+//    io      core 1, prio 4  DI (5 ms / INT), AI (100 ms), relays, DI->DO mirror,
+//                            BOOT button + LEDs. Nothing else can hold it up.
+//    modbus  core 1, prio 3  RS485 polling (modbus_rtu.cpp)
+//    loop()  core 1, prio 1  serial console + report, MQTT uplink / GSM, NTP->RTC,
+//                            captive-portal DNS, restart after Save
+//    httpd   core 0, prio 2  web pages + API (webconfig.cpp, esp_http_server)
+//    + the core's own tasks: WiFi / TCP-IP, Ethernet, MQTT client, PPP.
+//  Shared data: the I/O snapshot `io` and the I2C bus (expanders + RTC) are
+//  only touched while holding ioMtx (IoLock); readers take a copy (ioCopy()).
+//  The Modbus module has its own lock.
 // =============================================================================
 #include <Arduino.h>
 #include <SPI.h>
@@ -58,6 +70,16 @@ struct IoSnapshot {
 
 static IoSnapshot io = {};
 
+// One lock for the I/O data AND the I2C bus (expanders + RTC share it).
+// Recursive: a locked function may call another locked function.
+static SemaphoreHandle_t ioMtx = nullptr;
+struct IoLock {
+  IoLock()  { xSemaphoreTakeRecursive(ioMtx, portMAX_DELAY); }
+  ~IoLock() { xSemaphoreGiveRecursive(ioMtx); }
+};
+// Consistent copy of the I/O data for reports, MQTT and the web page
+static IoSnapshot ioCopy() { IoLock l; return io; }
+
 // ----------------------------------------------------------------------------
 //  Drivers / globals
 // ----------------------------------------------------------------------------
@@ -77,7 +99,7 @@ static uint8_t  diLastRaw  = 0x00;
 static uint8_t  diStableCnt[8] = {0};
 static uint8_t  doShadow   = 0x00;  // expander output register image
 
-static bool     jsonMode   = false;
+static volatile bool jsonMode = false;
 static uint32_t printMs    = PRINT_MS_DEFAULT;
 static bool     expanderConflict = false;
 
@@ -97,6 +119,7 @@ static uint8_t bcd2dec(uint8_t v) { return (v >> 4) * 10 + (v & 0x0F); }
 static uint8_t dec2bcd(uint8_t v) { return ((v / 10) << 4) | (v % 10); }
 
 static bool i2cPresent(uint8_t addr) {
+  IoLock l;
   Wire.beginTransmission(addr);
   return Wire.endTransmission() == 0;
 }
@@ -120,6 +143,7 @@ static void i2cScan() {
 //  RTC (DS3231)
 // ----------------------------------------------------------------------------
 static bool rtcRead(char* out /*20*/) {
+  IoLock l;
   Wire.beginTransmission(RTC_ADDR);
   Wire.write(0x00);
   if (Wire.endTransmission(false) != 0) return false;
@@ -135,6 +159,7 @@ static bool rtcRead(char* out /*20*/) {
 static bool rtcSet(int Y, int M, int D, int h, int m, int s) {
   if (Y < 2000 || Y > 2099 || M < 1 || M > 12 || D < 1 || D > 31 ||
       h < 0 || h > 23 || m < 0 || m > 59 || s < 0 || s > 59) return false;
+  IoLock l;
   Wire.beginTransmission(RTC_ADDR);
   Wire.write(0x00);
   Wire.write(dec2bcd(s));
@@ -166,6 +191,7 @@ static int32_t daysFromCivil(int y, unsigned m, unsigned d) {
 // Returns 0 if there is no RTC, its oscillator stopped (OSF) or it was never
 // set (year before 2025). Then the NTP clock is used if it has synced.
 static uint32_t rtcReadEpoch() {
+  IoLock l;
   if (io.rtcOk) {
     Wire.beginTransmission(RTC_ADDR);
     Wire.write(0x0F);                                 // status register
@@ -216,6 +242,7 @@ static void serviceTimeSync() {
 //  Digital outputs
 // ----------------------------------------------------------------------------
 static bool setDO(uint8_t idx /*0..7*/, bool on) {
+  IoLock l;
   if (!io.doOk || idx > 7) return false;
   uint8_t img = doShadow;
   if (on) img |=  (1 << DO_BIT[idx]);
@@ -231,9 +258,10 @@ static void setAllDO(bool on) {
 }
 
 // ---- Relay test mode: DOn follows DIn ----
-static bool doMirror = DO_MIRROR_DI_DEFAULT;
+static volatile bool doMirror = DO_MIRROR_DI_DEFAULT;
 
 static void mirrorAllDO() {                    // copy all 8 DI states to the relays
+  IoLock l;
   if (!doMirror || !io.doOk) return;
   for (uint8_t i = 0; i < 8; i++) setDO(i, io.di[i]);
 }
@@ -243,6 +271,7 @@ static void mirrorAllDO() {                    // copy all 8 DI states to the re
 // ----------------------------------------------------------------------------
 // Read expander and remap to logical DI1..DI8 (bit0 = DI1), true = energised
 static bool readDiLogical(uint8_t& logical) {
+  IoLock l;
   uint8_t port;
   if (!diExp.readInputs(port)) return false;
   logical = 0;
@@ -259,6 +288,7 @@ static void serviceDigitalInputs(bool force) {
   uint32_t now = millis();
   if (!force && (now - last) < DI_POLL_MS) return;
   last = now;
+  IoLock l;
   if (!io.diOk) return;
 
   uint8_t logical;
@@ -298,6 +328,7 @@ static void serviceAnalogInputs() {
   uint32_t now = millis();
   if ((now - last) < AI_SAMPLE_MS) return;
   last = now;
+  IoLock l;                                  // ~4 ms for 8 x 16 conversions
 
   for (uint8_t ch = 0; ch < 8; ch++) {
     const AiChannelCfg& c = AI_CFG[ch];
@@ -348,7 +379,7 @@ static void serviceAnalogInputs() {
 // ----------------------------------------------------------------------------
 //  Reporting
 // ----------------------------------------------------------------------------
-static void printTable() {
+static void printTable(const IoSnapshot& io) {   // a copy, printed without holding the lock
   Serial.println();
   Serial.printf("=== Mach-Logic-Pro I/O | up %lu s", (unsigned long)(io.uptimeMs / 1000));
   if (io.rtcOk) Serial.printf(" | %s", io.timestamp);
@@ -390,29 +421,27 @@ static void jadd(char* buf, size_t len, size_t& o, const char* fmt, ...) {
 // matters to the parser: do not reorder, rename or add keys without agreement.
 //   {"location":"Pune","name":"sozo","deviceID":"98c377a1678c","type":"Ficus-GW",
 //    "timestamp":1796730038,"ip":"192.168.1.43","mac":"98:c3:77:a1:67:8c",
-//    "imei":"","simnumber":"","sigQ":"","modbus":[{"id":1,"40100":230.12,...}],
+//    "imei":"","simnumber":"","sigQ":"","modbus":[{"id":1,"40100":230.12,...},...],
 //    "AI1":12.00,...,"AI8":0.00,"DI1":0,...,"DI8":0,"DO1":0,...,"DO8":0}
 // AIn = loop current in mA. DIn / DOn = 0 or 1. timestamp = Unix seconds, UTC,
 // from the RTC (0 = time not set yet). imei / simnumber are read from the modem
-// in GSM mode, "" otherwise. sigQ is a placeholder. modbus = registers in
-// MB_REGS[] (config.h), keyed by register number, null when not read.
+// in GSM mode, "" otherwise. sigQ is a placeholder. modbus = the addresses set
+// on the web page's Modbus tab, keyed by address, null when not read.
 size_t buildTelemetryJson(char* buf, size_t len, uint32_t seq) {
   (void)seq;                                         // msgCounter not in this format
+  const IoSnapshot io = ioCopy();                    // runs in the loop and web server tasks
   size_t o = 0;
   jadd(buf, len, o,
        "{\"location\":\"%s\",\"name\":\"%s\",\"deviceID\":\"%s\",\"type\":\"%s\","
        "\"timestamp\":%lu,\"ip\":\"%s\",\"mac\":\"%s\",\"imei\":\"%s\",\"simnumber\":\"%s\","
-       "\"sigQ\":\"\",\"modbus\":[{\"id\":%u",
+       "\"sigQ\":\"\",\"modbus\":",
        uplinkLocation(), uplinkDeviceName(), uplinkDeviceId(), uplinkDeviceType(),
        (unsigned long)rtcReadEpoch(), uplinkIp().c_str(), uplinkMac(),
-       uplinkImei(), uplinkSimId(), gSet.mbId);
-  // modbus: {"id":1,"40100":230.12,...}; null = no valid reply from the device
-  for (uint8_t i = 0; i < MB_REG_COUNT; i++) {
-    float v;
-    if (modbusValue(i, v)) jadd(buf, len, o, ",\"%u\":%.2f", MB_REGS[i].reg, v);
-    else                   jadd(buf, len, o, ",\"%u\":null", MB_REGS[i].reg);
-  }
-  jadd(buf, len, o, "}]");
+       uplinkImei(), uplinkSimId());
+  // modbus: [{"id":10,"2008":231.5,...}] - one object per slave ID, keyed by the
+  // address as typed on the Modbus page; null = no valid reply from the device
+  if (o < len) o += modbusJson(buf + o, len - o);
+  if (o >= len) o = len - 1;
   for (uint8_t i = 0; i < 8; i++) jadd(buf, len, o, ",\"AI%u\":%.2f", i + 1, io.ai[i].mA);
   for (uint8_t i = 0; i < 8; i++) jadd(buf, len, o, ",\"DI%u\":%u", i + 1, io.di[i] ? 1 : 0);
   for (uint8_t i = 0; i < 8; i++) jadd(buf, len, o, ",\"DO%u\":%u", i + 1, io.doState[i] ? 1 : 0);
@@ -420,8 +449,25 @@ size_t buildTelemetryJson(char* buf, size_t len, uint32_t seq) {
   return o;
 }
 
+// Scaled analog values for the web Status page only (NOT in the MQTT payload).
+// Scaling per channel is set in AI_CFG[] (config.h), e.g. 4 mA = 0, 20 mA = 100 %:
+//   [{"name":"AI1","value":50.00,"unit":"%","lo":0,"hi":100,"status":"OK"},...]
+size_t buildAiScaledJson(char* buf, size_t len) {
+  const IoSnapshot io = ioCopy();
+  size_t o = 0;
+  jadd(buf, len, o, "[");
+  for (uint8_t i = 0; i < 8; i++) {
+    const AiChannelCfg& c = AI_CFG[i];
+    const AiReading& r = io.ai[i];
+    jadd(buf, len, o, "%s{\"name\":\"%s\",\"value\":%.2f,\"unit\":\"%s\",\"lo\":%g,\"hi\":%g,\"status\":\"%s\"}",
+         i ? "," : "", c.name, r.value, c.unit, c.engLo, c.engHi, aiStatusStr(r.status));
+  }
+  jadd(buf, len, o, "]");
+  return o;
+}
+
 static void printJson() {
-  static char buf[2048];
+  static char buf[TELEMETRY_MAX];
   buildTelemetryJson(buf, sizeof(buf), 0);
   Serial.println(buf);
 }
@@ -432,11 +478,15 @@ static void serviceReport() {
   if ((now - last) < printMs) return;
   last = now;
 
-  io.uptimeMs = now;
-  io.timestamp[0] = '\0';
-  if (io.rtcOk && !rtcRead(io.timestamp)) io.timestamp[0] = '\0';
-
-  if (jsonMode) printJson(); else printTable();
+  IoSnapshot snap;
+  {
+    IoLock l;
+    io.uptimeMs = now;
+    io.timestamp[0] = '\0';
+    if (io.rtcOk && !rtcRead(io.timestamp)) io.timestamp[0] = '\0';
+    snap = io;
+  }
+  if (jsonMode) printJson(); else printTable(snap);
 }
 
 // ----------------------------------------------------------------------------
@@ -459,7 +509,8 @@ static void printHelp() {
     "  mode <eth|wifi|gsm>   set link mode (same as BOOT button, restarts)\n"
     "  mqtt                  show link / MQTT status\n"
     "  at <command>          send an AT command to the GSM modem (GSM mode)\n"
-    "  mb                    Modbus readings and errors\n"
+    "  gsmprobe              find the modem's UART wiring and speed (GSM mode)\n"
+    "  mb                    Modbus settings, readings and errors\n"
     "  mbread <id> <reg> <n> read n registers, e.g. mbread 1 40100 4 (shows all formats)\n"
     "  settings              show stored settings (passwords hidden)\n"
     "  factory               erase stored settings -> secrets.h defaults, restart"));
@@ -483,22 +534,24 @@ static void handleCommand(char* line) {
     if (doMirror) mirrorAllDO();
     Serial.printf("OK relay test mode %s\n", doMirror ? "ON (DOn follows DIn)" : "OFF");
   }
-  else if (!strcmp(line, "reset")) { memset(io.diCount, 0, sizeof(io.diCount)); Serial.println(F("OK counters cleared")); }
+  else if (!strcmp(line, "reset")) { { IoLock l; memset(io.diCount, 0, sizeof(io.diCount)); } Serial.println(F("OK counters cleared")); }
   else if (!strcmp(line, "scan"))  i2cScan();
   else if (!strcmp(line, "time")) {
     char t[20];
     if (rtcRead(t)) Serial.println(t); else Serial.println(F("ERR RTC not found"));
   }
   else if (sscanf(line, "settime %d-%d-%d %d:%d:%d", &Y, &M, &D, &h, &m, &s) == 6) {
-    if (rtcSet(Y, M, D, h, m, s)) { io.rtcOk = true; Serial.println(F("OK time set")); }
+    if (rtcSet(Y, M, D, h, m, s)) { { IoLock l; io.rtcOk = true; } Serial.println(F("OK time set")); }
     else Serial.println(F("ERR bad value or RTC not found"));
   }
   else if (!strcmp(line, "mqtt")) uplinkPrintStatus();
   else if (!strncmp(line, "at ", 3)) uplinkModemCmd(line + 3);
+  else if (!strcmp(line, "gsmprobe")) uplinkGsmProbe();
   else if (!strcmp(line, "mb")) modbusPrint();
   else if (!strcmp(line, "settings")) { settingsPrint(); Serial.printf("access point: %s\n", webconfigSsid()); }
   else if (!strcmp(line, "factory")) {
     settingsFactoryReset();
+    modbusConfigReset();                           // Modbus tab back to config.h defaults
     Serial.println(F("settings reset to secrets.h defaults - restarting"));
     Serial.flush(); delay(200); ESP.restart();
   }
@@ -606,7 +659,36 @@ static void setupAdc() {
                 : zeros == 8 ? "OK (all channels 0 - no loops connected?)" : "OK");
 }
 
+// ----------------------------------------------------------------------------
+//  FreeRTOS tasks
+// ----------------------------------------------------------------------------
+#define IO_TASK_PRIO      4
+#define MODBUS_TASK_PRIO  3
+#define TASK_STACK        4096
+
+// I/O: digital inputs (+ DI->DO mirror), analog inputs, BOOT button + LEDs.
+// Wakes every 1 ms; the services keep their own timing (DI 5 ms, AI 100 ms).
+static void ioTask(void*) {
+  for (;;) {
+    bool intHit = false;
+    if (diIntFlag) { diIntFlag = false; intHit = true; }
+    serviceDigitalInputs(intHit);
+    serviceAnalogInputs();
+    modeSelectService();                   // BOOT button + mode LEDs
+    vTaskDelay(pdMS_TO_TICKS(1));
+  }
+}
+
+// Modbus RTU polling: one request at a time, steps every 1 ms
+static void modbusTask(void*) {
+  for (;;) {
+    modbusService();
+    vTaskDelay(pdMS_TO_TICKS(1));
+  }
+}
+
 void setup() {
+  ioMtx = xSemaphoreCreateRecursiveMutex();  // before anything touches I2C or io
   Serial.begin(SERIAL_BAUD);
   delay(300);
   Serial.println(F("\n\n=== Mach-Logic-Pro 1.0 | I/O + MQTT uplink | stage 2 dev ==="));
@@ -632,28 +714,26 @@ void setup() {
   Serial.printf("[RTC] DS3231 : %s %s\n", io.rtcOk ? "OK" : "not found", io.rtcOk ? io.timestamp : "");
 
   modeSelectBegin(onLinkModeChanged);
-  webconfigBegin(modeSelectGet());         // configuration access point + web page
+  modbusBegin();                           // before the web server: it serves the Modbus tab
+  webconfigBegin(modeSelectGet());         // configuration access point + web server task
   uplinkBegin(modeSelectGet());
-  modbusBegin();
 
   serviceDigitalInputs(true);
+
+  xTaskCreatePinnedToCore(ioTask,     "io",     TASK_STACK, nullptr, IO_TASK_PRIO,     nullptr, 1);
+  xTaskCreatePinnedToCore(modbusTask, "modbus", TASK_STACK, nullptr, MODBUS_TASK_PRIO, nullptr, 1);
+  Serial.println(F("[RTOS] tasks: io (prio 4), modbus (prio 3), loop (prio 1), web server (prio 2)"));
   Serial.println(F("Type 'help' for commands.\n"));
 }
 
 // ----------------------------------------------------------------------------
-//  Loop (non-blocking)
+//  Loop = the network / console task (I/O and Modbus run in their own tasks)
 // ----------------------------------------------------------------------------
 void loop() {
-  bool intHit = false;
-  if (diIntFlag) { diIntFlag = false; intHit = true; }
-  serviceDigitalInputs(intHit);
-
-  serviceAnalogInputs();
-  serviceReport();
-  serviceSerial();
-  modeSelectService();                     // BOOT button + mode LEDs
-  uplinkService();                         // MQTT telemetry
+  serviceReport();                         // serial table / json
+  serviceSerial();                         // serial commands
+  uplinkService();                         // MQTT telemetry, GSM bring-up
   serviceTimeSync();                       // NTP -> RTC (UTC)
-  modbusService();                         // RS485 meter, non-blocking
-  webconfigService();                      // access point web page
+  webconfigService();                      // captive-portal DNS, restart after Save
+  delay(2);                                // let lower-priority work run
 }
