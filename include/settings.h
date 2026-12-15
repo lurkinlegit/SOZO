@@ -18,7 +18,7 @@ struct Settings {
   char     mqttPass[64];
   char     location[32];
   char     name[32];
-  uint8_t  mbId;
+  uint8_t  mbId;             // legacy (before the Modbus tab): only seeds its first-boot defaults
   uint32_t mbBaud;
   char     apPass[65];       // WPA2 password of the configuration access point (>= 8 chars)
   char     adminPass[33];    // login for the settings page (user "admin")

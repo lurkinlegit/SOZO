@@ -1,0 +1,150 @@
+/* Mach-Logic-Pro / Ficus-GW configuration pages - edit freely.
+   No web fonts or CDN: the board has no internet, everything is local. */
+:root{
+  --nav:#111827; --nav-text:#f9fafb; --nav-muted:#9ca3af;
+  --brand:#1d4ed8; --brand-hover:#1e40af;
+  --ok:#10b981; --ok-bg:#d1fae5; --ok-text:#047857;
+  --bad:#dc2626; --bad-bg:#fee2e2;
+  --bg:#f3f4f6; --card:#fff; --line:#e5e7eb; --track:#e5e7eb;
+  --text:#111827; --muted:#6b7280; --radius:10px;
+}
+*{box-sizing:border-box}
+html,body{margin:0}
+body{font-family:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
+     background:var(--bg);color:var(--text);font-size:14px;line-height:1.45}
+svg.i{width:16px;height:16px;vertical-align:-3px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+
+/* ---------- top bar + tabs ---------- */
+.top{background:var(--nav);color:var(--nav-text);height:52px;padding:0 20px;display:flex;align-items:center;gap:12px;position:sticky;top:0;z-index:5}
+.top .brand{min-width:0;display:flex;align-items:center;gap:10px;font-weight:600;font-size:16px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.top .brand svg.i{width:20px;height:20px}
+.top .right{margin-left:auto;display:flex;align-items:center;gap:12px;color:var(--nav-muted);font-size:13px}
+.btn-ghost{white-space:nowrap;display:inline-flex;align-items:center;gap:6px;color:var(--nav-text);background:transparent;border:1px solid #374151;
+           border-radius:7px;padding:6px 12px;font-size:13px;text-decoration:none;cursor:pointer}
+.btn-ghost:hover{background:#1f2937}
+.tabs{background:#fff;border-bottom:1px solid var(--line);padding:0 20px;display:flex;gap:4px}
+.tabs a{padding:12px 12px 10px;color:var(--muted);text-decoration:none;font-weight:500;border-bottom:2px solid transparent}
+.tabs a.active{color:var(--brand);border-bottom-color:var(--brand)}
+.tabs a:hover{color:var(--text)}
+
+/* ---------- pills ---------- */
+.pill{white-space:nowrap;display:inline-flex;align-items:center;gap:6px;border-radius:999px;padding:2px 10px;font-size:12px;font-weight:500}
+.pill::before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor}
+.pill.ok{background:#064e3b;color:#6ee7b7}
+.pill.bad{background:#7f1d1d;color:#fca5a5}
+.tag{display:inline-flex;align-items:center;gap:5px;border-radius:999px;padding:1px 9px;font-size:12px;font-weight:500}
+.tag::before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor}
+.tag.ok{background:var(--ok-bg);color:var(--ok-text)}
+.tag.bad{background:var(--bad-bg);color:var(--bad)}
+
+/* ---------- page + cards ---------- */
+main{max-width:980px;margin:0 auto;padding:20px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:16px 18px;margin-bottom:16px;box-shadow:0 1px 2px rgba(0,0,0,.04)}
+.card h2{font-size:15px;font-weight:600;margin:0 0 12px}
+.kv{display:grid;grid-template-columns:1fr 1fr;gap:8px 24px}
+.kv div{color:var(--muted);min-width:0;overflow-wrap:anywhere}
+.kv b{color:var(--text);font-weight:500}
+
+/* analog bars */
+.ai{display:grid;grid-template-columns:1fr 1fr;gap:10px 32px}
+.ai .r{display:grid;grid-template-columns:118px 1fr 92px;white-space:nowrap;align-items:center;gap:10px}
+.ai .r .sv{text-align:right;color:var(--muted)} .ai .r .sv b{color:var(--text);font-weight:600}
+.muted{color:var(--muted)}
+.ai .r span{color:var(--muted)} .ai .r b{color:var(--text);font-weight:500}
+.bar{height:8px;background:var(--track);border-radius:99px;overflow:hidden}
+.bar i{display:block;height:100%;background:var(--ok);border-radius:99px;transition:width .4s}
+.bar i.low{background:#9ca3af} .bar i.high{background:var(--bad)}
+
+/* digital chips + relay switches (display only) */
+.chips{display:flex;flex-wrap:wrap;gap:10px}
+.chip{min-width:46px;text-align:center;padding:4px 10px;border-radius:999px;font-size:12px;font-weight:600;
+      background:#f3f4f6;color:var(--muted);border:1px solid var(--line)}
+.chip.on{background:var(--ok);color:#fff;border-color:var(--ok)}
+.sw{display:inline-flex;align-items:center;gap:8px;padding:3px 4px 3px 10px;border-radius:999px;font-size:12px;font-weight:600;
+    background:#f3f4f6;color:var(--muted);border:1px solid var(--line)}
+.sw::after{content:"";width:16px;height:16px;border-radius:50%;background:#fff;box-shadow:0 0 0 1px var(--line)}
+.sw.on{background:var(--ok);color:#fff;border-color:var(--ok)}
+.sw.on::after{box-shadow:none}
+
+.upd{display:flex;justify-content:flex-end;align-items:center;gap:6px;color:var(--muted);font-size:12px;margin-top:12px}
+
+/* ---------- forms ---------- */
+label{display:flex;align-items:center;gap:6px;font-size:13px;color:#374151;margin:0 0 5px}
+input,select{width:100%;height:38px;padding:0 11px;border:1px solid #d1d5db;border-radius:7px;font:inherit;background:#fff;color:var(--text)}
+input:focus,select:focus{outline:none;border-color:var(--brand);box-shadow:0 0 0 3px rgba(29,78,216,.15)}
+input::placeholder{color:#9ca3af}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px 20px}
+.field{min-width:0}
+.row{display:flex;gap:8px}
+.row select{flex:1;min-width:0}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;height:40px;padding:0 16px;border:0;border-radius:7px;
+     background:var(--brand);color:#fff;font:inherit;font-weight:600;cursor:pointer;width:100%}
+.btn:hover{background:var(--brand-hover)}
+.btn:disabled{opacity:.6;cursor:default}
+.btn-sm{height:38px;width:auto;padding:0 14px;background:#fff;color:var(--text);border:1px solid #d1d5db;font-weight:500}
+.btn-sm:hover{background:#f9fafb}
+.hint{display:block;color:var(--muted);font-size:12px;margin-top:5px}
+#wifi_ssid{margin-top:8px}
+.savebar{position:sticky;bottom:0;padding:12px 0 16px;background:linear-gradient(transparent,var(--bg) 30%)}
+.msg{margin-top:8px;font-size:13px;text-align:center}
+.ok{color:var(--ok-text)} .bad{color:var(--bad)}
+
+/* Modbus tab */
+.grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:14px 20px}
+.ghead{display:flex;align-items:center;justify-content:space-between;margin-bottom:12px}
+.ghead h2{margin:0}
+.btn-link{background:none;border:0;color:var(--bad);font:inherit;font-size:13px;cursor:pointer;padding:4px 0}
+.field.addr{margin-top:14px}
+.group .hint{margin-top:6px}
+.actions{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:16px}
+.actions .btn-sm svg.i{margin-right:2px}
+.rt{width:100%;border-collapse:collapse;font-size:13px}
+.rt th{text-align:left;font-weight:500;color:var(--muted);padding:6px 8px;border-bottom:1px solid var(--line)}
+.rt td{padding:6px 8px;border-bottom:1px solid var(--line);color:var(--text);width:auto}
+.rt td.mono{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px}
+.empty{color:var(--muted);text-align:center;padding:18px 0}
+
+/* password eye */
+.pw{position:relative}
+.pw input{padding-right:40px}
+.pw button{position:absolute;right:4px;top:4px;width:32px;height:30px;border:0;background:none;color:var(--muted);cursor:pointer}
+
+/* ---------- saving / restart overlay ---------- */
+.overlay{position:fixed;inset:0;z-index:50;display:flex;align-items:center;justify-content:center;padding:20px;
+         background:rgba(17,24,39,.45);backdrop-filter:blur(2px)}
+.overlay-box{background:var(--card);border-radius:12px;padding:28px 32px;max-width:340px;width:100%;text-align:center;
+             box-shadow:0 10px 30px rgba(0,0,0,.2)}
+.overlay-box h3{margin:14px 0 6px;font-size:16px;font-weight:600}
+.overlay-box p{margin:0;color:var(--muted);font-size:13px}
+.overlay-box a{color:var(--brand)}
+.overlay-actions{display:flex;gap:8px;justify-content:center;margin-top:16px}
+.overlay-actions .btn{width:auto;text-decoration:none;color:#fff}
+.overlay-actions .btn-sm{color:var(--text)}
+.spinner{width:36px;height:36px;margin:0 auto;border-radius:50%;border:3px solid var(--line);border-top-color:var(--brand);
+         animation:spin .8s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+
+/* ---------- login ---------- */
+.center{min-height:calc(100vh - 52px);display:flex;align-items:center;justify-content:center;padding:20px}
+.login{width:100%;max-width:380px;padding:28px 26px}
+.login h1{font-size:22px;font-weight:600;text-align:center;margin:0 0 22px}
+.login .field{margin-bottom:14px}
+.login .foot{text-align:center;color:var(--muted);font-size:12px;margin-top:14px}
+
+.demo{background:#fef3c7;color:#92400e;padding:6px 12px;font-size:12px;text-align:center}
+
+/* ---------- phones ---------- */
+@media (max-width:640px){
+  main{padding:12px}
+  .top{padding:0 12px}
+  .tabs{padding:0 8px}
+  .kv,.ai,.grid2{grid-template-columns:1fr}
+  .grid3{grid-template-columns:1fr 1fr}
+  .rt th:nth-child(4),.rt td:nth-child(4){display:none}     /* phone: hide raw bytes */
+  .top{gap:8px}
+  .top .brand{font-size:15px}
+  .btn-ghost{font-size:0;gap:0;padding:7px 9px}      /* phone: log-out icon only */
+}
+
+body.loading main{visibility:hidden;animation:show 0s 4s forwards}   /* hidden until the login check is done */
+@keyframes show{to{visibility:visible}}                              /* never stay blank longer than 4 s */

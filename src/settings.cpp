@@ -83,6 +83,6 @@ void settingsPrint() {
   Serial.printf("mqtt      : %s  user \"%s\" / %s\n", gSet.mqttUri, gSet.mqttUser,
                 gSet.mqttPass[0] ? "********" : "(none)");
   Serial.printf("payload   : location \"%s\", name \"%s\"\n", gSet.location, gSet.name);
-  Serial.printf("modbus    : slave %u, %lu baud\n", gSet.mbId, (unsigned long)gSet.mbBaud);
+  Serial.println(F("modbus    : set on the web page's Modbus tab - see \"mb\""));
   Serial.println(F("web login : admin / ********   (change on the web page)"));
 }

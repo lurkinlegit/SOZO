@@ -13,3 +13,7 @@
 
 # Secrets (Stage 2: WiFi / MQTT credentials)
 include/secrets.h
+*.zip
+rtos-tasks.diff
+image_*.jpg
+Docs/

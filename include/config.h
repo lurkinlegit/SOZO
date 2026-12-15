@@ -81,29 +81,19 @@ static const uint8_t DO_BIT[8] = { 4, 5, 6, 7, 0, 1, 2, 3 };
 // Can be switched at run time with the serial command "mirror 0" / "mirror 1".
 #define DO_MIRROR_DI_DEFAULT 1
 
-// ---------------- Modbus RTU master on RS485 (Stage 3) ----------------
-// Test device: Elite 300 energy meter (register map: 32-bit float, low word first)
-#define MB_ENABLED           1
-#define MB_BAUD              9600
-#define MB_SERIAL_CONFIG     SERIAL_8N1
-#define MB_SLAVE_ID          1
-#define MB_REG_OFFSET        40001     // wire address = register number - 40001 (40100 -> 99)
-#define MB_TIMEOUT_MS        300       // max wait for one reply
-#define MB_POLL_MS           2000      // read all registers every 2 s
-#define MB_FLOAT_LOW_WORD_FIRST 1      // "40100 (LSR) - 40101 (MSR)" in the map
-
-// Registers to read (holding registers, function 03, each a 32-bit float).
-// The register number is also the key in the MQTT "modbus" object.
-struct MbRegCfg { uint16_t reg; const char* name; const char* unit; };
-static const MbRegCfg MB_REGS[] = {
-  { 40100, "V_R",  "V" },
-  { 40102, "V_Y",  "V" },
-  { 40104, "V_B",  "V" },
-  { 40114, "I_R",  "A" },
-  { 40116, "I_Y",  "A" },
-  { 40118, "I_B",  "A" },
-  { 40134, "PF_R", ""  },
-  { 40136, "PF_Y", ""  },
-  { 40138, "PF_B", ""  },
-};
-#define MB_REG_COUNT (sizeof(MB_REGS) / sizeof(MB_REGS[0]))
+// ---------------- Modbus RTU master on RS485 ----------------
+// What to read is set on the web page (Modbus tab) and saved in flash. The
+// values below are only the FIRST-BOOT DEFAULTS (and what "factory" restores):
+// the Elite 300 test meter - holding registers, 32-bit float, low word first.
+#define MB_ENABLED             1
+#define MB_BAUD                9600      // line: 9600 8N1
+#define MB_SLAVE_ID            1
+#define MB_TIMEOUT_MS          300       // max wait for one reply
+#define MB_POLL_MS             2000      // read everything every 2 s
+#define MB_DEFAULT_REG_TYPE    4         // 0 coil, 1 discrete input, 3 input reg, 4 holding reg
+#define MB_DEFAULT_DATA_TYPE   4         // 0 int16, 1 uint16, 2 int32, 3 uint32, 4 float32
+#define MB_DEFAULT_WORD_ORDER  1         // 0 ABCD, 1 CDAB (low word first), 2 BADC, 3 DCBA
+#define MB_DEFAULT_ADDRS       { 40100, 40102, 40104, 40114, 40116, 40118, 40134, 40136, 40138 }
+#define MB_REG_OFFSET          40001     // serial "mbread": 40100 -> wire address 99
+#define MB_STR_(x)             #x
+#define MB_STR(x)              MB_STR_(x)
