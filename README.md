@@ -1,13 +1,19 @@
-# Mach-Logic-Pro 1.0 — I/O Controller Firmware
+# Mach-Logic-Pro 1.0 — Ficus-GW I/O Gateway Firmware
 
-Firmware for the **Mach-Logic-Pro 1.0** board (ESP32-S3-WROOM-1U-N8). It reads
-**8 analog inputs**, **8 digital inputs** and **8 relay outputs**, and publishes them
-to an **MQTT broker** over the link the customer selects: **Ethernet, WiFi or GSM**.
+Firmware for the **Mach-Logic-Pro 1.0** board (ESP32-S3-WROOM-1U-N8), sold as the **Ficus-GW** gateway.
+It reads **8 analog inputs (4-20 mA)**, **8 digital inputs**, drives **8 relays**, polls **Modbus RTU devices on
+RS485**, and publishes everything to an **MQTT broker** over the link the customer selects: **Ethernet, WiFi or
+GSM (LTE)**. A built-in WiFi access point serves a web page for status and all settings.
 
 | Stage | Scope | Status |
 | --- | --- | --- |
-| Stage 1 (`main`, `v0.1.0`) | Read AI / DI / DO, print on the serial monitor | Done, tested on board |
-| Stage 2 (`feature/stage2-mqtt`) | Link mode selection + MQTT uplink | WiFi ✔, Ethernet ✔, GSM written but not yet tested |
+| Stage 1 (`v0.1.0`) | Read AI / DI / DO, print on the serial monitor | Done, tested on board |
+| Stage 2 (`v0.2.0-alpha.1`) | Link mode selection, MQTT uplink, fixed payload format | Done |
+| Stage 3 | Settings in flash, Modbus RTU, access point + web UI, relay test mode | Done, tested on board |
+| **`v0.3.0`** (current `main`) | FreeRTOS tasks, configurable Modbus tab, `esp_http_server` web UI, **GSM via the N706's own MQTT client** | Ethernet ✔, WiFi ✔, GSM ✔ (SIM, network, IP, MQTT login on board) |
+
+The repository is kept on **GitHub** and **mirrored to the company Gitea** with the same branches, tags and
+history. `main` is identical on both.
 
 ---
 
@@ -16,38 +22,41 @@ to an **MQTT broker** over the link the customer selects: **Ethernet, WiFi or GS
 1. [System overview](#1-system-overview)
 2. [Hardware and pin map](#2-hardware-and-pin-map)
 3. [Repository layout](#3-repository-layout)
-4. [Firmware architecture](#4-firmware-architecture)
+4. [Firmware architecture (FreeRTOS)](#4-firmware-architecture-freertos)
 5. [Boot sequence](#5-boot-sequence)
-6. [Main loop](#6-main-loop)
-7. [Selecting the link mode](#7-selecting-the-link-mode)
-8. [Inputs and outputs](#8-inputs-and-outputs)
-9. [MQTT topics and payload](#9-mqtt-topics-and-payload)
-10. [Getting started](#10-getting-started)
-11. [Serial commands](#11-serial-commands)
-12. [Testing each link](#12-testing-each-link)
-13. [Known hardware issues](#13-known-hardware-issues)
-14. [Branches and versions](#14-branches-and-versions)
-15. [Roadmap](#15-roadmap)
+6. [Selecting the link mode](#6-selecting-the-link-mode)
+7. [GSM: N706 modem MQTT over AT commands](#7-gsm-n706-modem-mqtt-over-at-commands)
+8. [Web page (access point)](#8-web-page-access-point)
+9. [Inputs and outputs](#9-inputs-and-outputs)
+10. [Modbus RTU (RS485)](#10-modbus-rtu-rs485)
+11. [MQTT topics and payload](#11-mqtt-topics-and-payload)
+12. [Getting started](#12-getting-started)
+13. [Serial commands](#13-serial-commands)
+14. [Testing each link](#14-testing-each-link)
+15. [Known hardware issues](#15-known-hardware-issues)
+16. [Repositories, branches and versions](#16-repositories-branches-and-versions)
+17. [Roadmap](#17-roadmap)
 
 ---
 
 ## 1. System overview
 
 ```text
-  FIELD SIDE                      MACH-LOGIC-PRO 1.0                         CLOUD
- ────────────                ─────────────────────────────              ──────────────
+  FIELD SIDE                        MACH-LOGIC-PRO 1.0                                    CLOUD
+ ────────────                ─────────────────────────────────────                 ──────────────
 
- 4-20 mA sensors ──AI1-8──►  MCP3208 ADC ──SPI──┐
-                                                │
- 24 V signals  ───DI1-8──►  PC817 ─► TCA6408A ──┤
-                            optos    (U13)  I2C │      ┌──► W5500 ──── RJ45 ─────┐
-                                                ├─ ESP32-S3 ─┤                     │
- Relays        ◄──DO1-8───  TCA6408A (U14) ◄────┤  (firmware)├──► WiFi ── antenna ─┼──► MQTT broker
-                                                │      └──► N706 ── LTE ─────────┘     │
- RTC DS3231    ◄─────────── I2C ────────────────┘   (only the selected link runs)     ▼
-                                                                                 MQTT Explorer /
- BOOT button (SW2) ──► link mode select     LED1 / LED2 ──► mode indication     dashboard / back-end
- USB-C (CH340G)    ──► serial console + programming
+ 4-20 mA sensors ──AI1-8──►  165 Ω shunt ─► MCP3208 ADC ──SPI──┐
+                                                               │
+ 24 V / contacts ──DI1-8──►  PC817 optos ─► TCA6408A U13 ──I2C─┤
+                                                               │         ┌─► W5500 ─── RJ45 ──────┐
+ Relays (NO/CO) ◄──DO1-8───  BC847 ◄─ TCA6408A U14 ◄─────I2C───┤         │                        │
+                                                               ├ ESP32-S3┼─► WiFi ─── antenna ────┼──► MQTT broker
+ RTC DS3231M    ◄──────────────────────────────────────────I2C─┤         │                        │     (Org_sozo/...)
+                                                               │         └─► N706 ── LTE ─────────┘          │
+ Modbus devices ◄──RS485──►  ADM3485 ◄──────────────────UART2──┘          (only the selected link runs)     ▼
+                                                                                                        dashboard /
+ Phone / laptop ──WiFi──► access point "Ficus-GW-xxxxxx" ──► web page: status, settings, Modbus            back-end
+ USB-C (CH340G) ──► serial console + programming        BOOT button + LED1/LED2 ──► link mode (bench use)
 ```
 
 ---
@@ -58,20 +67,29 @@ to an **MQTT broker** over the link the customer selects: **Ethernet, WiFi or GS
 | --- | --- | --- |
 | Analog inputs AI1–AI8 | MCP3208 12-bit ADC (SPI, FSPI bus) | CLK 38, MISO 39, MOSI 40, CS 41 |
 | Digital inputs DI1–DI8 | TCA6408A U13 @ 0x20 + PC817 optos | I2C SDA 14, SCL 21, INT 48 |
-| Relay outputs DO1–DO8 | TCA6408A U14 @ 0x21 + BC847 drivers | I2C SDA 14, SCL 21 |
+| Relay outputs DO1–DO8 | TCA6408A U14 @ 0x21 + BC847 drivers | I2C SDA 14, SCL 21, INT 47 |
 | Real-time clock | DS3231M @ 0x68 | I2C SDA 14, SCL 21 |
 | Ethernet | W5500 (SPI, HSPI bus) | CLK 15, MISO 7, MOSI 6, CS 16, INT 5, RST 4 |
-| GSM / LTE Cat.1 | Neoway N706 (UART1) | TX 2, RX 1, PWRKEY 13, RESET 12 |
+| GSM / LTE Cat.1 | Neoway **N706B** on UART1, via U16 TXS0102 level shifter (1.8 V ↔ 3.3 V) | **TX 1, RX 2**, PWRKEY 13, RESET 12 |
+| RS485 (Modbus) | ADM3485, UART2 | RX 17, TX 11, DE 18 |
+| CAN | SN65HVD231 (not used by the firmware yet) | TX 19, RX 8 |
 | Mode button | SW2 "BOOT" | GPIO 0 (active LOW) |
 | Status LEDs | LED1, LED2 (active HIGH) | GPIO 9, GPIO 10 |
 | Serial console | CH340G → USB-C | UART0, GPIO 43 / 44 |
+
+* **Modem UART pins:** the schematic net names are crossed. GPIO2 is labelled `ESP-UART-TXD` but receives from the
+  modem's TXD; GPIO1 is labelled `ESP-UART-RXD` but sends to the modem's RXD. The firmware uses **TX = GPIO1,
+  RX = GPIO2** (`board_pins.h`).
+* **PWRKEY / RESET** go through NPN transistors (Q13 / Q12): GPIO **HIGH** = key pressed / modem held in reset.
+* **Modem LEDs** (driven by the modem itself): **D48** = STATUS (on = modem running), **D47** = NET_STATUS
+  (steady = searching / no SIM, blinking = registered on the network).
 
 **Expander bit order on the PCB** (handled in `config.h`):
 
 ```text
 DI1 DI2 DI3 DI4 DI5 DI6 DI7 DI8        DO1 DO2 DO3 DO4 DO5 DO6 DO7 DO8
  P7  P6  P5  P4  P3  P2  P1  P0         P4  P5  P6  P7  P0  P1  P2  P3
- (DI inputs are active-LOW: the opto pulls the pin low when 24 V is applied)
+ (DI inputs are active-LOW: the opto pulls the pin low when it conducts)
 ```
 
 ---
@@ -80,456 +98,353 @@ DI1 DI2 DI3 DI4 DI5 DI6 DI7 DI8        DO1 DO2 DO3 DO4 DO5 DO6 DO7 DO8
 
 ```text
 SOZO/
-├── platformio.ini            board, flash size, serial speed, USB CDC off
+├── platformio.ini            board, flash size, serial speed, USB CDC off, LittleFS
 ├── README.md                 this file
+├── data/                     web pages, uploaded to LittleFS ("Upload Filesystem Image")
+│   ├── index.html            Status page
+│   ├── settings.html         Settings page (link, WiFi, APN, MQTT, site, passwords)
+│   ├── modbus.html           Modbus tab (RS485 line + register groups, test read)
+│   ├── login.html            login page
+│   ├── app.js                all page logic (JSON API calls)
+│   └── style.css             look and feel (brand colour: --brand)
 ├── include/
 │   ├── board_pins.h          every GPIO by name
-│   ├── config.h              timing, I2C addresses, AI channel table, bit maps
+│   ├── config.h              timing, I2C addresses, AI channel table + scaling, bit maps, Modbus defaults
 │   ├── mcp3208.h             ADC driver interface
 │   ├── tca6408.h             I/O expander driver interface
 │   ├── mode_select.h         BOOT button + LED link-mode selection
-│   ├── uplink.h              network link + MQTT interface
-│   ├── secrets.example.h     template for credentials   (committed)
-│   └── secrets.h             real WiFi / MQTT / APN       (NOT committed, .gitignore)
+│   ├── settings.h            settings stored in flash (NVS)
+│   ├── webconfig.h           access point + web server
+│   ├── modbus_rtu.h          configurable Modbus RTU master
+│   ├── uplink.h              network links + MQTT
+│   ├── secrets.example.h     template for credentials / first-boot defaults (committed)
+│   └── secrets.h             real WiFi / MQTT / APN / passwords        (NOT committed, .gitignore)
 └── src/
-    ├── main.cpp              setup, loop, I/O services, reporting, serial commands
+    ├── main.cpp              setup, FreeRTOS tasks, I/O services, reporting, serial commands
     ├── mcp3208.cpp           ADC driver
     ├── tca6408.cpp           I/O expander driver
-    ├── mode_select.cpp       mode button, LED patterns, saves mode to flash
-    └── uplink.cpp            Ethernet / WiFi / GSM bring-up, MQTT client
-```
-
-**Include graph** (arrows = `#include`):
-
-```text
-                 ┌──► board_pins.h
-                 ├──► config.h
-   main.cpp ─────┼──► mcp3208.h  ◄── mcp3208.cpp ──► SPI.h
-                 ├──► tca6408.h  ◄── tca6408.cpp ──► Wire.h
-                 ├──► mode_select.h ◄── mode_select.cpp ──► Preferences.h (NVS)
-                 └──► uplink.h   ◄── uplink.cpp ──► WiFi.h, ETH.h, PPP.h,
-                                                    mqtt_client.h, secrets.h
+    ├── mode_select.cpp       mode button, LED patterns
+    ├── settings.cpp          load / save / factory reset of settings
+    ├── webconfig.cpp         access point, captive portal, esp_http_server, JSON API, login sessions
+    ├── modbus_rtu.cpp        Modbus engine (groups, data types, word orders, test read)
+    └── uplink.cpp            Ethernet / WiFi (esp-mqtt) and GSM (N706 AT-command MQTT)
 ```
 
 ---
 
-## 4. Firmware architecture
+## 4. Firmware architecture (FreeRTOS)
 
-Three layers. The drivers only move bytes; all behaviour lives in the services.
+The work is split into FreeRTOS tasks, so a slow network or web request never delays the I/O.
+
+| Task | Core | Priority | Work |
+| --- | --- | --- | --- |
+| `io` | 1 | 4 | DI scan + debounce, AI sampling, relay mirror (DIn → DOn), BOOT button / LEDs |
+| `modbus` | 1 | 3 | One Modbus request at a time, every address once per poll interval |
+| `loop()` | 1 | 1 | Serial console, serial report, MQTT telemetry (Ethernet / WiFi), NTP / RTC, restarts |
+| `httpd` | 0 | 2 | Web server (`esp_http_server`): pages + JSON API |
+| `gsm` | 0 | 1 | GSM mode only: drives the N706 with AT commands (wake, SIM, network, data, MQTT, publish) |
 
 ```text
-┌──────────────────────────────────────────────────────────────────────────┐
-│  APPLICATION  (main.cpp, mode_select.cpp, uplink.cpp)                     │
-│                                                                          │
-│  serviceDigitalInputs()  serviceAnalogInputs()  setDO()   rtcRead()      │
-│            │                     │                │           │          │
-│            └──────────┬──────────┴────────────────┴───────────┘          │
-│                       ▼                                                  │
-│               ┌───────────────┐   buildTelemetryJson()                   │
-│               │ IoSnapshot io │ ─────────────┬──────────────────┐        │
-│               └───────────────┘              ▼                  ▼        │
-│                                      serviceReport()     uplinkService() │
-│                                      (serial table/json) (MQTT publish)  │
-├──────────────────────────────────────────────────────────────────────────┤
-│  DRIVERS      MCP3208 (SPI)     TCA6408 (I2C)     esp-mqtt, lwIP, TLS    │
-├──────────────────────────────────────────────────────────────────────────┤
-│  HARDWARE     ADC    DI/DO expanders    RTC    W5500 / WiFi / N706       │
-└──────────────────────────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────────────────────────┐
+│  TASKS     io ──► IoSnapshot io (ioMtx) ◄── loop / httpd read a copy (ioCopy)     │
+│            modbus ──► Modbus results (mbMtx) ◄── payload / web page              │
+│            loop ──► buildTelemetryJson() ──┬──► esp-mqtt (ETH / WiFi)             │
+│                                            └──► gsm task ──► AT+MQTTPUBS (GSM)    │
+├──────────────────────────────────────────────────────────────────────────────────┤
+│  DRIVERS   MCP3208 (SPI)   TCA6408 (I2C)   UART2 RS485   esp-mqtt + lwIP   UART1   │
+├──────────────────────────────────────────────────────────────────────────────────┤
+│  HARDWARE  ADC   DI/DO expanders   RTC   ADM3485   W5500 / WiFi   N706 modem      │
+└──────────────────────────────────────────────────────────────────────────────────┘
 ```
 
-* `IoSnapshot io` is the single source of truth. Services write it, reports read it.
-* Serial JSON and MQTT telemetry are built by the **same** function, so they never differ.
-* All three links feed the **same** network stack (lwIP), so one MQTT client serves all of them.
+* `IoSnapshot io` is the single source of truth, protected by a recursive mutex (`IoLock`); readers take a copy.
+* Serial JSON, MQTT telemetry and the web page all use the **same** data, so they never disagree.
+* Ethernet and WiFi share one ESP32 MQTT client (esp-mqtt). **GSM does not use the ESP32's network stack**: the
+  modem has its own internet connection and MQTT client (see section 7).
 
 ---
 
 ## 5. Boot sequence
 
 ```text
-                 ┌────────────────────────┐
-                 │ Power on / reset       │
-                 └───────────┬────────────┘
-                             ▼
-                 ┌────────────────────────┐
-                 │ Serial 115200, LEDs off│
-                 └───────────┬────────────┘
-                             ▼
-                 ┌────────────────────────┐
-                 │ I2C start + bus scan   │
-                 └───────────┬────────────┘
-                             ▼
-                 ╱ 0x20 and 0x21 both  ╲      no     ┌──────────────────────────┐
-                 ╲ answer?             ╱ ──────────► │ CONFLICT MODE            │
-                             │ yes                   │ DI read-only, relays off │
-                             ▼                       └────────────┬─────────────┘
-                 ┌────────────────────────┐                       │
-                 │ U13: all inputs        │                       │
-                 │ U14: OUTPUT=0 first,   │                       │
-                 │      then CONFIG=0     │  (relays stay OFF)    │
-                 └───────────┬────────────┘                       │
-                             ▼◄───────────────────────────────────┘
-                 ┌────────────────────────┐
-                 │ MCP3208 on FSPI + check│
-                 └───────────┬────────────┘
-                             ▼
-                 ┌────────────────────────┐
-                 │ DS3231 RTC probe       │
-                 └───────────┬────────────┘
-                             ▼
-                 ┌────────────────────────┐
-                 │ Read link mode (flash) │   default: ETH
-                 └───────────┬────────────┘
-                             ▼
-                 ┌────────────────────────┐
-                 │ uplinkBegin(mode)      │   starts ONLY the selected link
-                 └───────────┬────────────┘
-                             ▼
-                 ┌────────────────────────┐
-                 │ loop()                 │
-                 └────────────────────────┘
+ Power on / reset
+   ▼
+ Serial 115200, LEDs off
+   ▼
+ I2C start + bus scan ── 0x20 and 0x21 both answer? ── no ──► CONFLICT MODE (DI read-only, relays off)
+   ▼ yes
+ U13 all inputs, U14 OUTPUT=0 then CONFIG=0  (relays stay OFF)
+   ▼
+ MCP3208 check, DS3231 RTC probe
+   ▼
+ Load settings from flash (first boot: secrets.h defaults)
+   ▼
+ Read link mode ──► Modbus begin ──► access point + web server
+   ▼
+ uplinkBegin(mode)  — starts ONLY the selected link (GSM: starts the gsm task)
+   ▼
+ Start FreeRTOS tasks: io, modbus  ──►  loop()
 ```
 
 ---
 
-## 6. Main loop
+## 6. Selecting the link mode
 
-No `delay()`. Every pass calls each service; each one runs only when its timer is due.
-
-```text
-   ┌──────────────────────────────────────────────────────────────────┐
-   │                                                                  │
-   ▼                                                                  │
- DI INT flag? ──► serviceDigitalInputs()   every 5 ms, or now on INT  │
-                         │                                            │
-                         ▼                                            │
-                  serviceAnalogInputs()    every 100 ms (8 ch x 16)   │
-                         │                                            │
-                         ▼                                            │
-                  serviceReport()          every 1 s  → serial        │
-                         │                                            │
-                         ▼                                            │
-                  serviceSerial()          every pass → commands      │
-                         │                                            │
-                         ▼                                            │
-                  modeSelectService()      BOOT button + LEDs         │
-                         │                                            │
-                         ▼                                            │
-                  uplinkService()          every 10 s → MQTT          │
-                         │                 (GSM: 60 s)                │
-                         └────────────────────────────────────────────┘
-
-   Each timed service starts with:   if (millis() - last < PERIOD) return;
-```
-
----
-
-## 7. Selecting the link mode
-
-The customer chooses **one** link. Only that link is started; the other two stay off.
-
-### Button and LEDs (test interface)
-
-```text
-   press BOOT          press BOOT          press BOOT
- ┌───────────┐       ┌───────────┐       ┌───────────┐
- │ ETHERNET  │ ────► │   WIFI    │ ────► │    GSM    │ ────► back to ETHERNET
- └───────────┘       └───────────┘       └───────────┘
-  LED1 steady         LED1 blinking       LED2 steady
-  LED2 off            LED2 off            LED1 off
-
-  While choosing, the pattern blinks fast. 3 s after the last press the mode is
-  saved to flash and the board restarts on the new link.
-```
+The customer chooses **one** link. Only that link is started; the other two stay off. The access point and web
+page run in every mode.
 
 | Mode | `link_mode` | LED1 | LED2 | Needs |
 | --- | --- | --- | --- | --- |
 | 1 | `eth` | ON | off | Cable to a router with DHCP |
-| 2 | `wifi` | blinking | off | `WIFI_SSID`, `WIFI_PASS` in `secrets.h`, antenna on U.FL |
-| 3 | `gsm` | off | ON | Active SIM, LTE antenna, `GSM_APN` in `secrets.h` |
+| 2 | `wifi` | blinking | off | WiFi network + password (web page), antenna on the U.FL connector |
+| 3 | `gsm` | off | ON | Active SIM with data, LTE antenna, APN (web page) |
 
-> Do not hold BOOT while powering up or pressing RESET (SW1) — that enters download mode.
+How to change it:
 
-### Mode change flow
+* **Web page** → Settings → Link mode → Save (board restarts) — the normal way once the board is in its enclosure.
+* **Serial**: `mode eth` / `mode wifi` / `mode gsm` (restarts).
+* **BOOT button** (bench use): each press steps ETH → WIFI → GSM; 3 s after the last press the mode is saved and
+  the board restarts.
 
-```text
- BOOT button ──┐
- "mode wifi" ──┼──► save link_mode to flash (NVS) ──► restart ──► uplinkBegin(mode)
- (future UI) ──┘                                                     │
-                       ┌─────────────────────┬───────────────────────┼
-                       ▼                     ▼                       ▼
-                 ETH: W5500 + DHCP    WIFI: station join     GSM: power modem, PPP call
-                       │                     │                       │
-                       └──────────┬──────────┴───────────────────────┘
-                                  ▼
-                          got IP address  ──► NTP time sync
-                                  ▼
-                          MQTT connect (same code for all links)
-                                  ▼
-                          publish status, info, telemetry
-```
-
-### GSM bring-up (N706 over PPP)
+> Do not hold BOOT while powering up or pressing RESET (SW1) — that enters the ESP32 download mode.
 
 ```text
- start ──► try AT ──answers──► read ATI, SIM, signal, registration
-             │                          │
-          no answer                     ▼
-             ▼                   registered? ──no (120 s)──► FAILED (debug with "at ...")
-      press PWRKEY 1.2 s                │ yes
-      wait 10 s, retry (x2)             ▼
-                                 PPP data call ──► got IP ──► MQTT
+ ETH:  W5500 + DHCP ──┐
+ WIFI: station join ──┴──► got IP ──► NTP time sync ──► esp-mqtt connect ──► telemetry every 10 s
+ GSM:  gsm task ──► modem gets IP itself ──► AT+MQTTCONN ──► AT+MQTTPUBS telemetry every 60 s
 ```
 
 ---
 
-## 7b. Configuration access point (web page)
+## 7. GSM: N706 modem MQTT over AT commands
 
-Once the board is closed in its enclosure, the BOOT button cannot be reached. Instead, the board always runs its
-own WiFi network while it is powered, with a web page for status and settings.
+The ESP32 does **not** run TCP/IP or MQTT over GSM. The **N706B has its own internet stack and MQTT client**; the
+`gsm` task drives it with AT commands over UART1 (115200 baud).
+
+```text
+ 1 WAKE      AT at 115200 (15 s), then 4800, 9600, 57600, 38400, 19200, 2400, 230400, 460800, 921600
+             │ no answer ──► press PWRKEY 2 s ──► wait up to 30 s ──► try all speeds again
+             │ answered at another speed ──► AT+IPR=115200 + AT&W (saved in the modem)
+             ▼
+             ATE0, AT+CMEE=2, log: ATI, AT+GMR, AT+IPR?, AT+MQTTMUX?, IMEI (AT+CGSN), ICCID (AT+CCID)
+ 2 NETWORK   AT+CPIN? = READY (60 s; sends the SIM PIN if one is set)
+             registered: AT+CEREG? / AT+CGREG? / AT+CREG? = 1 or 5 (120 s), signal from AT+CSQ
+ 3 DATA      AT+CGDCONT=1,"IP","<APN>" ──► AT+XIIC=1 ──► AT+XIIC? = 1 + IP address (60 s)
+ 4 MQTT      AT+MQTTCONNPARAM="<deviceID>","<user>","<pass>"
+             AT+MQTTCONN="<host>:<port>",1,60      (clean session, keep-alive 60 s)
+             AT+MQTTSTATE? = 1
+ 5 ONLINE    every 60 s: AT+MQTTPUBS=0,1,"<topic>",<length> ──► '>' ──► raw JSON ──► OK
+             every 30 s: AT+CSQ + AT+MQTTSTATE?
+```
+
+* **PWRKEY is pressed only when the modem does not answer AT** — a 2 s press while it is running switches it off.
+* **Lost connection** (`+MQTTDISCONNED`, failed publish or state check): the task checks what was lost (modem /
+  registration / data link / MQTT), restarts from that step and waits 5, 10, 20, 40, 60 s between tries.
+* `AT+MQTTPUBS` sends the length first and the raw bytes after the `>` prompt, so the JSON's quotes need no escaping.
+* TLS (`mqtts://`) is not supported on GSM yet; use `mqtt://`.
+* Test sketches that run `AT+IPR=<speed>` + `AT&W` change the modem's speed **permanently**. The firmware finds it
+  again at any of the speeds above and sets it back to 115200.
+
+---
+
+## 8. Web page (access point)
+
+Once the board is closed in its enclosure, everything is done from the web page. The board always runs its own
+WiFi network while it is powered.
 
 ```text
  phone / laptop ──WiFi──► "Ficus-GW-a1678c"  (WPA2, password = AP password)
-                              │
                               ▼  http://192.168.4.1   (opens by itself on most phones)
-                 ┌──────────────────────────────┐        ┌──────────────────────────────────┐
-                 │ Status (no login)            │ ─────► │ Settings (user admin + password) │
-                 │ link, IP, MQTT, time         │        │ link mode  ETH / WiFi / GSM      │
-                 │ AI1-8 mA, DI / relays        │        │ WiFi SSID + password, APN, PIN   │
-                 │ Modbus values                │        │ MQTT URI, user, password         │
-                 │ refreshes every 3 s          │        │ location, name                   │
-                 └──────────────────────────────┘        │ Modbus slave ID, baud            │
-                                                         │ AP password, admin password      │
-                                                         └───────────────┬──────────────────┘
-                                                                         ▼ Save
-                                                   saved in flash ──► board restarts with new settings
+                         Login (user admin + admin password)
+                              ▼
+        ┌───────────────────────┬────────────────────────────────┬─────────────────────────────────┐
+        │ STATUS                │ SETTINGS                       │ MODBUS                          │
+        │ link, IP, MQTT, time  │ link mode ETH / WiFi / GSM     │ RS485 line: baud, data bits,    │
+        │ AI1-8: mA + bar +     │ WiFi network (scan dropdown)   │   parity, stop bits, poll, tmo  │
+        │   scaled value        │ APN, SIM PIN                   │ register groups: slave ID, type,│
+        │ DI / relays           │ MQTT URI, user, password       │   data type, word order, mf,    │
+        │ Modbus values         │ location, name                 │   PLC / raw, address list       │
+        │ refresh every 3 s     │ AP password, admin password    │ Test read (nothing saved)       │
+        │                       │ Save ──► restart               │ Save ──► used at once           │
+        └───────────────────────┴────────────────────────────────┴─────────────────────────────────┘
 ```
 
-* The access point runs **alongside** Ethernet, WiFi or GSM — telemetry keeps flowing while the page is open.
+* The web server is ESP-IDF **`esp_http_server`** (6 sockets, LRU purge) — pages load in well under a second.
 * Password fields are never shown; leave them empty to keep the current value.
-* First-boot defaults come from `secrets.h` (`AP_PASS`, `ADMIN_PASS`, WiFi, broker…). **Change both passwords on the
-  first visit** — the AP is on whenever the board is powered.
-* `settings` on the serial console lists the stored values (passwords hidden); `factory` erases them and goes back to
-  the `secrets.h` defaults.
-* In WiFi link mode the access point follows the router's WiFi channel; a phone connected to the AP may drop briefly
-  while the board joins the router.
+* First-boot defaults come from `secrets.h` (`AP_PASS`, `ADMIN_PASS`, WiFi, broker …). **Change both passwords on
+  the first visit** — the AP is on whenever the board is powered.
+* Pages live in `data/` and must be uploaded separately: PlatformIO → **Build Filesystem Image** → **Upload
+  Filesystem Image**. After changing `data/`, upload the filesystem again.
 
-## 8. Inputs and outputs
+### JSON API (used by `app.js`)
 
-### Analog inputs (per channel, every 100 ms)
+| Method | URL | Purpose |
+| --- | --- | --- |
+| POST | `/api/login`, `/api/logout` | Session cookie `sid` |
+| GET | `/api/status` | Live values incl. scaled AI (`ai`) |
+| GET / POST | `/api/settings` | Read (no passwords) / save → restart in 3 s |
+| GET | `/api/wifi` | Scan nearby WiFi networks (~2 s, on demand) |
+| GET / POST | `/api/modbus` | Read / save Modbus line + groups (used at once, no restart) |
+| POST | `/api/modbus/test` | Read the posted groups once (stops after 15 s or 32 addresses), nothing saved |
+
+All APIs except login need a valid session. Unknown pages redirect to the home page (captive portal).
+
+---
+
+## 9. Inputs and outputs
+
+### Analog inputs (every 100 ms)
 
 ```text
- 4-20 mA ─► 165 Ω shunt ─► MCP3208 x16 ─► average ─► EMA filter ─► volts ─► mA ─► scale ─► status
-            (15 + 150 Ω)    (12-bit)                  (α = 0.30)   x3.3/4095  /165   AI_CFG   OK/OPEN/OVER
+ 4-20 mA ─► 165 Ω shunt ─► MCP3208 ×16 ─► average ─► EMA (α 0.30) ─► volts ─► mA ─► status
+            (15 + 150 Ω)   (12-bit)                                  ×3.3/4095  /165   OK / OPEN / OVER
 
- Example: 12 mA ─► 1.98 V ─► raw 2457 ─► 12.00 mA ─► 50.0 % (range 0-100 %) ─► OK
+ 4 mA = 0.66 V = 819 counts      20 mA = 3.30 V = 4095 counts      1 count ≈ 4.9 µA
 ```
 
-* `OPEN` = below 3.6 mA (broken wire). `OVER` = ADC saturated (above ~20 mA).
-* Channel name, mode (`4_20MA`, `0_20MA`, `VOLTAGE`, `RAW`, `DISABLED`), range and unit are set in `AI_CFG[]` in `config.h`.
+* **MQTT always sends mA** (2 decimals). The sensor type is unknown to the firmware; the back-end converts mA to
+  engineering units.
+* **Web page** also shows a **scaled value** per channel, from `AI_CFG[]` in `config.h` (name, mode, range, unit),
+  e.g. 4 mA = 0 %, 20 mA = 100 %. Modes: `4_20MA`, `0_20MA`, `VOLTAGE`, `RAW`, `DISABLED`.
+* `OPEN` = below `AI_OPEN_MA` (3.6 mA; set 2.0 for sensors that go down to 3 mA). `OVER` = ADC saturated (> ~20 mA).
 
 ### Digital inputs (every 5 ms or on interrupt)
 
 ```text
- 24 V ─► PC817 ─► U13 port ─► remap DI_BIT[] ─► invert ─┐
-                                                         ▼
-                     ┌────── same as last read? ── no ──► reset counter
-                     │ yes
-                     ▼
-              differs from stable? ── no ──► nothing to do
-                     │ yes
-                     ▼
-              counter + 1 ── reached 4 (20 ms)? ── yes ──► accept new state
-                                                           OFF→ON: pulse count + 1
+ input ─► PC817 ─► U13 port ─► remap DI_BIT[] ─► invert ─► 4 equal samples (20 ms) ─► new state
+                                                                                   OFF→ON: pulse count + 1
 ```
 
 ### Relay outputs
 
-* All relays are forced **OFF** at boot (output register written before pins become outputs).
-* Switch from the serial console: `do 3 1`, `do 3 0`, `doall 0`.
-
-### Modbus RTU (RS485)
-
-The board is a Modbus RTU master on RS485 (ADM3485, UART2: RX 17, TX 11, DE 18). It reads the registers listed in
-`MB_REGS[]` in `config.h`, one request at a time, without blocking the I/O loop.
-
-```text
- every 2 s:  40100 ─► 40102 ─► ... ─► 40138      one request per register (function 03, 2 registers)
-              │
-              ├─ reply OK  ─► value stored  ─► "40100": 230.12  in the next MQTT message
-              ├─ timeout   ─► value = null     (300 ms, meter unplugged / wrong ID / A-B swapped)
-              └─ CRC / exception ─► value = null
-```
-
-Test device: **Elite 300** energy meter — slave ID 1, 9600 8N1, 32-bit floats, **low word first**.
-
-| Register | Name | Unit |
-| --- | --- | --- |
-| 40100 / 40102 / 40104 | V_R / V_Y / V_B, phase-to-neutral voltage | V |
-| 40114 / 40116 / 40118 | I_R / I_Y / I_B, line current | A |
-| 40134 / 40136 / 40138 | PF_R / PF_Y / PF_B, power factor | — |
-
-* Wire address = register number − 40001 (40100 is sent as 99), set by `MB_REG_OFFSET`.
-* Another device: change `MB_SLAVE_ID`, `MB_BAUD`, `MB_FLOAT_LOW_WORD_FIRST` and the `MB_REGS[]` list.
-* Unknown device: `mbread <id> <register> <count>` dumps registers as u16 / i16 and as float in both word
-  orders (a small built-in ModScan), to work out the right settings.
-
-### Relay test mode (Stage 3)
-
-Each relay follows its digital input, so every relay can be tested with a 24 V signal:
-
-```text
- DI1 ON  ──► DO1 ON          DI1 OFF ──► DO1 OFF
- DI2 ON  ──► DO2 ON          ...
- DI8 ON  ──► DO8 ON          DI8 OFF ──► DO8 OFF
-
- serial:  [DI] DI1 -> ON  (count 5)  -> DO ON
-```
-
-* On by default (`DO_MIRROR_DI_DEFAULT 1` in `config.h`). At boot the relays copy the current DI states.
-* `mirror 0` turns it off (relays keep their state, `do` commands work normally); `mirror 1` turns it back on.
-* While it is on, a manual `do` command is overridden at the next DI change.
+* All relays are forced **OFF** at boot (output register written before the pins become outputs).
+* Serial: `do 3 1`, `do 3 0`, `doall 0`.
+* **Relay test mode** (default on, `DO_MIRROR_DI_DEFAULT 1`): each relay follows its digital input. `mirror 0`
+  turns it off; while on, a manual `do` is overridden at the next DI change.
 
 ---
 
-## 9. MQTT topics and payload
+## 10. Modbus RTU (RS485)
+
+The board is a **Modbus RTU master** on RS485 (ADM3485, UART2). What to read is set on the **Modbus tab** of the
+web page and saved in flash (NVS namespace `mbcfg`), so a new meter or PLC needs no firmware change.
+
+| Setting | Options |
+| --- | --- |
+| Line | baud, data bits 7/8, parity N/E/O, stop bits 1/2, poll interval, reply timeout |
+| Groups | up to **8 groups**, **32 addresses per group**, **64 in total** |
+| Per group | slave ID 1–247, register type (0 coil, 1 discrete input, 3 input reg, 4 holding reg), data type (int16, uint16, int32, uint32, float32), word order (ABCD, CDAB, BADC, DCBA), multiplier `mf`, PLC or raw addressing, address list such as `2008, 2026, 2129-2133` |
+
+```text
+ every poll interval:  one request at a time, every address once (FreeRTOS "modbus" task)
+   ├─ reply OK  ─► value × mf ─► "2008": 231.5   in the next MQTT message
+   └─ timeout / CRC / exception ─► null
+```
+
+* **Test read** on the web page reads the groups once and shows each value, without saving.
+* Defaults (`config.h`, `MB_DEFAULT_*`) match the Elite 300 test meter: ID 1, 9600 8N1, holding registers,
+  float32 CDAB, addresses 40100 … 40138.
+* Serial: `mb` (settings, readings, errors) and `mbread <id> <reg> <n>` (dump registers in every format — a small
+  built-in ModScan for unknown devices).
+
+---
+
+## 11. MQTT topics and payload
 
 ### Topic
 
 ```text
 Org_sozo/                    MQTT_PREFIX  (secrets.h)
-└── Ficus-GW/                MQTT_GROUP   (secrets.h)
-    ├── 98c377a1678c         hardware 1 — QoS 1, every 10 s (GSM 60 s)
-    └── <mac of hardware 2>  hardware 2
+└── <MQTT_GROUP>/            MQTT_GROUP   (secrets.h) — agreed value: Ficus-GW
+    ├── 98c377a1678c         board 1 — QoS 1, every 10 s (GSM 60 s)
+    └── <mac of board 2>     board 2
 ```
 
-* **One topic per board**, named after its MAC address (12 lowercase hex digits, no colons). The same value is the
-  `deviceID` and the MQTT client ID.
-* Subscribe to `Org_sozo/Ficus-GW/+` to receive every board.
-* **Online / offline:** no separate status topic. A board is offline when no message has arrived for 3 publish
-  intervals (30 s; 180 s on GSM).
+* **One topic per board**, named after its MAC address (12 lowercase hex digits). The same value is the `deviceID`
+  and the MQTT client ID.
+* Subscribe to `Org_sozo/<MQTT_GROUP>/+` to receive every board. Publish only under `Org_sozo/` on the shared broker.
+* **Online / offline:** no separate status topic. A board is offline when no message has arrived for 3 intervals
+  (30 s; 180 s on GSM).
 
 ### Message (fixed format for the database)
 
 ```json
 {"location":"Pune","name":"sozo","deviceID":"98c377a1678c","type":"Ficus-GW",
- "timestamp":1796730038,"ip":"192.168.1.43","mac":"98:c3:77:a1:67:8c",
- "imei":"","simnumber":"","sigQ":"",
- "modbus":[{"id":1,"40100":230.12,"40102":231.05,"40104":229.87,"40114":1.25,"40116":1.31,
-            "40118":1.18,"40134":0.98,"40136":0.97,"40138":0.99}],
+ "timestamp":1796730038,"ip":"10.109.5.144","mac":"98:c3:77:a1:67:8c",
+ "imei":"867730089888444","simnumber":"8991900992665549342F","sigQ":"",
+ "modbus":[{"id":1,"40100":230.12,"40102":231.05,"40104":229.87}],
  "AI1":12.00,"AI2":3.95,"AI3":7.49,"AI4":0.00,"AI5":0.00,"AI6":0.00,"AI7":0.00,"AI8":0.00,
  "DI1":1,"DI2":0,"DI3":0,"DI4":0,"DI5":0,"DI6":0,"DI7":0,"DI8":0,
  "DO1":1,"DO2":0,"DO3":0,"DO4":0,"DO5":0,"DO6":0,"DO7":0,"DO8":0}
 ```
 
-About 550 bytes. **This format is fixed**: the database parser expects these keys in this order. Do not rename,
-reorder or add keys without agreeing it with the back-end first.
+**This format is fixed**: the database parser expects these keys in this order. Do not rename, reorder or add
+keys without agreeing it with the back-end first. Maximum size `TELEMETRY_MAX` = 3072 bytes.
 
 | Key | Type | Value |
 | --- | --- | --- |
-| `location` | string | Site (`DEVICE_LOCATION` in secrets.h), e.g. `Pune` |
-| `name` | string | Device / project name (`DEVICE_NAME`), e.g. `sozo` |
+| `location`, `name` | string | Site and device name (web page / `secrets.h` defaults) |
 | `deviceID` | string | MAC address, 12 lowercase hex digits; same as the topic |
-| `type` | string | `Ficus-GW` (`DEVICE_TYPE`) |
+| `type` | string | `Ficus-GW` |
 | `timestamp` | int | Unix time in seconds, UTC, from the RTC. `0` = clock not set yet |
-| `ip` | string | IP address on the active link (`""` until connected) |
+| `ip` | string | IP address on the active link (GSM: the modem's IP) |
 | `mac` | string | MAC address with colons, lowercase |
-| `imei` | string | Modem IMEI — filled in GSM mode, `""` on Ethernet / WiFi |
-| `simnumber` | string | SIM card number (ICCID) — filled in GSM mode, `""` otherwise |
-| `sigQ` | string | Placeholder, always `""` for now (signal quality, to be defined) |
-| `modbus` | array | One object per Modbus device: `id` = slave ID, then one key per register number with its value (`null` = no valid reply). Registers set in `MB_REGS[]` in config.h |
-| `AI1`…`AI8` | number | Loop current in **mA**, 2 decimals (4–20 mA; < 3.6 = no sensor / open loop) |
-| `DI1`…`DI8` | 0 / 1 | 1 = 24 V present on the input |
+| `imei`, `simnumber` | string | Modem IMEI and SIM ICCID in GSM mode, `""` otherwise |
+| `sigQ` | string | Placeholder, always `""` for now |
+| `modbus` | array | One object per slave ID: `id`, then one key per address **exactly as typed** on the Modbus tab; `null` = no valid reply |
+| `AI1`…`AI8` | number | Loop current in **mA**, 2 decimals |
+| `DI1`…`DI8` | 0 / 1 | Input state |
 | `DO1`…`DO8` | 0 / 1 | 1 = relay energised |
-
-There is no message counter in this format. To spot lost messages or restarts, the back-end can use the
-`timestamp` spacing (every 10 s, GSM 60 s). Everything else (scaled values, channel status, DI pulse counts,
-link type, signal) is shown only on the serial monitor (`table`, `mqtt`).
 
 ### Timestamp
 
-```text
- board online ──► NTP (pool.ntp.org) ──► sets DS3231 RTC in UTC   (at first fix, then every 6 h)
-                                                │
- every message ◄── timestamp = RTC as Unix seconds ◄──┘   works offline / right after reboot
-```
-
-* The RTC holds **UTC**; the back-end converts to IST (+05:30) for display.
-* If the RTC was never set (or lost power with no backup battery) the NTP clock is used; if neither is available
-  yet, `timestamp` is `0`.
-* Set it by hand with `settime 2026-12-08 08:15:00` (UTC = IST minus 5:30).
+* Ethernet / WiFi: NTP (pool.ntp.org) sets the DS3231 RTC in **UTC** at the first fix, then every 6 h.
+* GSM: no NTP yet — the RTC keeps the time (set it once over Ethernet / WiFi or with `settime`).
+* The back-end converts UTC to IST (+05:30). `settime 2026-12-08 08:15:00` sets the RTC by hand (UTC).
 
 ---
 
-## 10. Getting started
+## 12. Getting started
 
 ### Requirements
 
-* VS Code + PlatformIO, platform `espressif32` with **Arduino core 3.x** (tested on 3.3.12)
-* Board: **Espressif ESP32-S3-DevKitC-1-N8 (8 MB QD, No PSRAM)**, framework **Arduino**
+* VS Code + PlatformIO, platform `espressif32` 8.0.0 with **Arduino core 3.x** (tested on 3.3.12)
+* Board: **Espressif ESP32-S3-DevKitC-1-N8 (8 MB, no PSRAM)**, framework **Arduino**
 
-### platformio.ini
-
-```ini
-[env:esp32-s3-devkitc-1]
-platform = espressif32
-board = esp32-s3-devkitc-1
-framework = arduino
-
-board_upload.flash_size = 8MB
-board_build.partitions = default_8MB.csv
-upload_speed = 921600
-monitor_speed = 115200
-monitor_filters = esp32_exception_decoder, time
-
-build_flags =
-    -DARDUINO_USB_CDC_ON_BOOT=0     ; Serial -> UART0 -> CH340G -> USB-C
-    -DCORE_DEBUG_LEVEL=1
-```
-
-### Credentials
+### Credentials and first-boot defaults
 
 ```bash
 cp include/secrets.example.h include/secrets.h
 git check-ignore include/secrets.h        # must print the file name
 ```
 
-Edit `include/secrets.h`:
+Edit `include/secrets.h` (WiFi, APN, broker URI / user / password, `MQTT_PREFIX`, `MQTT_GROUP`, device location /
+name / type, `AP_PASS`, `ADMIN_PASS`). These are only **first-boot defaults** — after that, the web page settings
+stored in flash are used. `factory` (serial) goes back to these defaults.
 
-```cpp
-#define WIFI_SSID    "your-wifi"
-#define WIFI_PASS    "your-wifi-password"
-#define GSM_APN      "apn-from-sim-provider"
-#define GSM_PIN      ""
-#define MQTT_URI     "mqtt://<broker-ip>:1883"
-#define MQTT_USER    "<user>"
-#define MQTT_PASS    "<password>"
-#define MQTT_PREFIX  "Org_sozo"
-#define MQTT_GROUP   "Ficus-GW"
-#define DEVICE_LOCATION "Pune"
-#define DEVICE_NAME  "sozo"
-#define DEVICE_TYPE  "Ficus-GW"
-```
+> `secrets.h` is never committed. Copy it by hand to every PC that builds the firmware.
 
-### Build, flash, monitor
+### Build and flash (two uploads)
 
 ```bash
-pio run                       # build
-pio run -t upload             # flash over USB-C
+pio run -t upload             # 1. firmware
+pio run -t uploadfs           # 2. web pages in data/ (LittleFS)
 pio device monitor            # serial console, 115200
 ```
+
+In the PlatformIO sidebar: **Upload**, then **Build Filesystem Image** + **Upload Filesystem Image**.
 
 ### Watch the data
 
 ```bash
-# terminal: every message from every board
-mosquitto_sub -h <broker-ip> -p 1883 -u '<user>' -P '<password>' -t 'Org_sozo/Ficus-GW/#' -v
+mosquitto_sub -h <broker-ip> -p 1883 -u '<user>' -P '<password>' -t 'Org_sozo/#' -v
 ```
 
-Or connect **MQTT Explorer** with the same host, port, user and password (use a unique client ID).
+Or **MQTT Explorer** with the same host, port, user and password (use a unique client ID).
 
 ---
 
-## 11. Serial commands
+## 13. Serial commands
 
 Type in the serial monitor and press Enter.
 
@@ -537,33 +452,36 @@ Type in the serial monitor and press Enter.
 | --- | --- |
 | `help` | List commands |
 | `table` / `json` | Serial report format |
-| `rate <ms>` | Serial report period (100–60000) |
+| `rate <ms>` | Serial report period (100–60000); `rate 60000` keeps the log readable while debugging |
 | `do <1-8> <0\|1>` / `doall <0\|1>` | Switch a relay / all relays |
 | `mirror <0\|1>` | Relay test mode: DOn follows DIn (default on) |
 | `reset` | Clear DI pulse counters |
 | `scan` | I2C bus scan (expect 0x20, 0x21, 0x68) |
 | `time` / `settime YYYY-MM-DD HH:MM:SS` | Read / set the RTC (UTC) |
 | `mode` / `mode <eth\|wifi\|gsm>` | Show / set link mode (restarts) |
-| `mqtt` | Link, IP, signal, modem state, MQTT state, sent / failed, topic |
-| `at <AT command>` | Send an AT command to the N706 (GSM mode, before data call) |
-| `mb` | Modbus readings, OK / error count, last error per register |
+| `mqtt` | Link, IP, signal, modem step and speed, MQTT state, sent / failed, topic |
+| `at <AT command>` | Send an AT command to the N706 and print the reply (GSM mode), e.g. `at AT+CSQ` |
+| `gsmprobe` | Send AT at every speed on both pin orders and print what comes back (GSM mode) |
+| `mb` | Modbus settings, readings, OK / error count |
 | `mbread <id> <reg> <n>` | Read n registers and show them in every format, e.g. `mbread 1 40100 4` |
-| `settings` | Stored site settings (passwords hidden) and the access point name |
-| `factory` | Erase stored settings, back to `secrets.h` defaults, restart |
+| `settings` | Stored settings (passwords hidden) and the access point name |
+| `factory` | Erase stored settings and Modbus config, back to defaults, restart |
 
 ---
 
-## 12. Testing each link
+## 14. Testing each link
 
 ```text
- ETHERNET (mode eth)                 WIFI (mode wifi)                 GSM (mode gsm)
- ───────────────────                 ────────────────                 ──────────────
- [ETH] W5500 started                 [WIFI] connecting to "..."       [GSM] starting modem ...
- [ETH] cable connected               [WIFI] got IP 192.168.x.x        [GSM] modem answers AT
- [ETH] got IP 192.168.x.x            [MQTT] connected ... over wifi   [GSM] SIM / signal / register
- [MQTT] connected ... over eth                                        [GSM] starting PPP data call
-                                                                      [GSM] got IP
-                                                                      [MQTT] connected ... over gsm
+ ETHERNET (mode eth)              WIFI (mode wifi)                 GSM (mode gsm)
+ ───────────────────              ────────────────                 ──────────────
+ [ETH] W5500 started              [WIFI] connecting to "..."       [GSM] waking modem (AT at 115200 ...)
+ [ETH] cable connected            [WIFI] got IP 192.168.x.x        [GSM] modem answers AT at 115200 baud
+ [ETH] got IP 192.168.x.x         [MQTT] connected ... over wifi   [GSM] modem / firmware / IMEI / ICCID
+ [MQTT] connected ... over eth                                     [GSM] SIM ready
+                                                                   [GSM] registered on network, signal -57 dBm
+                                                                   [GSM] got IP 10.x.x.x
+                                                                   [GSM] connecting to MQTT ...
+                                                                   [MQTT] connected as ... over gsm
 ```
 
 | Symptom | Likely cause |
@@ -571,48 +489,71 @@ Type in the serial monitor and press Enter.
 | `W5500 init FAILED` | W5500 hardware: SPI lines, 25 MHz crystal, 3.3 V |
 | `cable connected` but no IP | Router not giving DHCP; try another port |
 | `[MQTT] connection refused` | Wrong MQTT user / password |
-| `[MQTT] error` repeating | Network cannot reach the broker (firewall, wrong IP / port) |
 | WiFi weak (below −75 dBm) | Antenna missing on the U.FL connector (1U module has none on board) |
-| GSM registered, no IP | Wrong APN or SIM not activated (Airtel M2M SIMs use a special APN) |
-| GSM `PPP data call FAILED` | N706 firmware may not support PPP — fall back to its MQTT AT commands |
+| `[GSM] modem not answering AT` | Modem saved at an unusual speed (run `gsmprobe`), P3 USB_BOOT jumper fitted, 3V8 supply, PWRKEY |
+| `[GSM] SIM not ready` | SIM not seated / inserted while powered (power-cycle), SIM PIN lock on, SIM blocked |
+| `[GSM] not registered` | Antenna, coverage, SIM plan (D47 stays steady) |
+| `[GSM] data link did not come up` | Wrong APN (phone SIM `airtelgprs.com`, M2M SIM: APN from the provider) or no data plan |
+| `[GSM] MQTT connect failed` | Broker address / user / password, broker not reachable from the mobile network |
+| `[GSM] publish refused` | Modem firmware without `AT+MQTTPUBS` — check the N706 AT manual |
+
+Always power the board **off** before inserting or removing a SIM.
 
 ---
 
-## 13. Known hardware issues
+## 15. Known hardware issues
 
-| Issue | Effect | Fix |
+| Issue | Effect | Fix (next board revision) |
 | --- | --- | --- |
+| Modem UART nets crossed (`ESP-UART-TXD` / `ESP-UART-RXD`) | Labels don't match signal direction | Firmware uses TX = GPIO1, RX = GPIO2; correct the net names |
 | Both TCA6408A ADDR pins on a 10k/10k divider (mid-rail) | DI and DO expanders may share one I2C address | U13: remove **R178** (→ 0x20). U14: remove **R212** (→ 0x21). Firmware detects the conflict and disables relays |
 | R81–R88 (0 Ω from AI signal to ground) | If fitted, every AI reads 0 | Leave **DNP** for 4–20 mA |
-| 165 Ω burden reaches full scale at exactly 20 mA | Cannot see over-range (>21 mA fault signals) | Optional: R73–R80 → 0 Ω (150 Ω), set `AI_SHUNT_OHMS 150` |
-| SW1 is wired to ESP_EN | Cannot be read by firmware | Mode selection uses SW2 (BOOT) instead |
+| 165 Ω burden reaches full scale at exactly 20 mA | Over-range (> 20 mA) can't be seen | Optional: R73–R80 → 0 Ω (150 Ω), set `AI_SHUNT_OHMS 150` |
+| R97 / R115 fitted on each DI | Opto conducts with the input open (dry-contact style) | Confirm the intended input type |
+| ADC reference = 3.3 V rail | Readings follow the rail tolerance | Precision reference in the next revision |
+| SW1 is wired to ESP_EN | Cannot be read by firmware | Mode selection uses SW2 (BOOT) |
 
 ---
 
-## 14. Branches and versions
+## 16. Repositories, branches and versions
+
+| Where | Role |
+| --- | --- |
+| GitHub `lurkinlegit/Sozo` | Development repository |
+| Company Gitea | Mirror — same branches, tags and commits (`git push --mirror`) |
 
 ```text
-main ─────●──────────────────────────────────────────────●────►  always a working build
-        v0.1.0 (Stage 1)                                 ▲ v0.2.0 (merge after GSM test)
-          \                                              │
-           feature/stage2-mqtt ──●───────●───────●───────┘
-                          mode button  WiFi+ETH   GSM
-                                      v0.2.0-alpha.1
+v0.1.0 ── Stage 1 ── v0.2.0-alpha.1 ── feature/stage2-mqtt ── feature/stage3 ── feature/web-ui
+                                                                                     │
+                                                       gsm-modem-mqtt ◄──────────────┘
+                                                             │
+ main ───────────────────────────────────────────────────────●── v0.3.0 (merge, all links working)
 ```
 
-* Work on `feature/stage2-mqtt`; merge into `main` with a pull request once tested on the board.
-* Never commit `include/secrets.h`.
+| Branch / tag | Content |
+| --- | --- |
+| `main` | Always a working build — currently `v0.3.0` |
+| `gsm-modem-mqtt` | GSM via the N706 MQTT client, configurable Modbus, web UI (merged into `main`) |
+| `feature/web-ui`, `feature/stage3`, `feature/stage2-mqtt` | Earlier stages, all included in `main` |
+| `v0.1.0`, `v0.2.0-alpha.1`, `v0.3.0` | Release tags |
+
+Workflow:
+
+* Work on a feature branch; merge into `main` only after testing on the board (firmware **and** filesystem image).
+* Push to both remotes: `git push origin <branch>` (GitHub) and `git push gitea <branch>` (Gitea).
+* Never commit `include/secrets.h`; check with `git status` before every commit.
 
 ---
 
-## 15. Roadmap
+## 17. Roadmap
 
 | Next | What |
 | --- | --- |
-| GSM test | Airtel M2M SIM: confirm APN, power-on timing, PPP support on N706 |
-| Settings over serial | `set wifi`, `set broker`, `set apn` stored in flash — no rebuild per site |
-| Offline buffer | Keep telemetry while the link is down, send when it returns |
-| DI events | Publish on every DI change, not only every 10 s |
+| GSM soak test | Long run on the M2M SIM: reconnects, data use, modem restarts |
+| Time over GSM | Set the RTC from the modem (`AT+CCLK?`) when there is no NTP |
+| `sigQ` | Fill signal quality in the payload (agree the format with the back-end) |
+| Offline buffer | Keep telemetry while the link is down, send it when it returns |
+| DI events | Publish on every DI change, not only on the interval |
 | Remote commands | `cmd` topic for relays and settings (off by default) |
-| Security | TLS (`mqtts://`, port 8883), one broker account per device |
-| Customer interface | Final UI for link selection (web page / app / HMI) — to be decided |
+| Security | TLS (`mqtts://`, port 8883), one broker account per device, HTTPS / stronger AP defaults |
+| CAN | Driver for the SN65HVD231 port |
