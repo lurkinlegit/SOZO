@@ -1,6 +1,3 @@
-# Sozo
-Analog &amp; Digital data collection and visualization sendiing it over hardware --> MQTT --> Cloude interface
-
 # Mach-Logic-Pro 1.0 — I/O Controller Firmware
 
 Firmware for the **Mach-Logic-Pro 1.0** board (ESP32-S3-WROOM-1U-N8). It reads
@@ -285,6 +282,37 @@ The customer chooses **one** link. Only that link is started; the other two stay
 
 ---
 
+## 7b. Configuration access point (web page)
+
+Once the board is closed in its enclosure, the BOOT button cannot be reached. Instead, the board always runs its
+own WiFi network while it is powered, with a web page for status and settings.
+
+```text
+ phone / laptop ──WiFi──► "Ficus-GW-a1678c"  (WPA2, password = AP password)
+                              │
+                              ▼  http://192.168.4.1   (opens by itself on most phones)
+                 ┌──────────────────────────────┐        ┌──────────────────────────────────┐
+                 │ Status (no login)            │ ─────► │ Settings (user admin + password) │
+                 │ link, IP, MQTT, time         │        │ link mode  ETH / WiFi / GSM      │
+                 │ AI1-8 mA, DI / relays        │        │ WiFi SSID + password, APN, PIN   │
+                 │ Modbus values                │        │ MQTT URI, user, password         │
+                 │ refreshes every 3 s          │        │ location, name                   │
+                 └──────────────────────────────┘        │ Modbus slave ID, baud            │
+                                                         │ AP password, admin password      │
+                                                         └───────────────┬──────────────────┘
+                                                                         ▼ Save
+                                                   saved in flash ──► board restarts with new settings
+```
+
+* The access point runs **alongside** Ethernet, WiFi or GSM — telemetry keeps flowing while the page is open.
+* Password fields are never shown; leave them empty to keep the current value.
+* First-boot defaults come from `secrets.h` (`AP_PASS`, `ADMIN_PASS`, WiFi, broker…). **Change both passwords on the
+  first visit** — the AP is on whenever the board is powered.
+* `settings` on the serial console lists the stored values (passwords hidden); `factory` erases them and goes back to
+  the `secrets.h` defaults.
+* In WiFi link mode the access point follows the router's WiFi channel; a phone connected to the AP may drop briefly
+  while the board joins the router.
+
 ## 8. Inputs and outputs
 
 ### Analog inputs (per channel, every 100 ms)
@@ -319,45 +347,116 @@ The customer chooses **one** link. Only that link is started; the other two stay
 * All relays are forced **OFF** at boot (output register written before pins become outputs).
 * Switch from the serial console: `do 3 1`, `do 3 0`, `doall 0`.
 
+### Modbus RTU (RS485)
+
+The board is a Modbus RTU master on RS485 (ADM3485, UART2: RX 17, TX 11, DE 18). It reads the registers listed in
+`MB_REGS[]` in `config.h`, one request at a time, without blocking the I/O loop.
+
+```text
+ every 2 s:  40100 ─► 40102 ─► ... ─► 40138      one request per register (function 03, 2 registers)
+              │
+              ├─ reply OK  ─► value stored  ─► "40100": 230.12  in the next MQTT message
+              ├─ timeout   ─► value = null     (300 ms, meter unplugged / wrong ID / A-B swapped)
+              └─ CRC / exception ─► value = null
+```
+
+Test device: **Elite 300** energy meter — slave ID 1, 9600 8N1, 32-bit floats, **low word first**.
+
+| Register | Name | Unit |
+| --- | --- | --- |
+| 40100 / 40102 / 40104 | V_R / V_Y / V_B, phase-to-neutral voltage | V |
+| 40114 / 40116 / 40118 | I_R / I_Y / I_B, line current | A |
+| 40134 / 40136 / 40138 | PF_R / PF_Y / PF_B, power factor | — |
+
+* Wire address = register number − 40001 (40100 is sent as 99), set by `MB_REG_OFFSET`.
+* Another device: change `MB_SLAVE_ID`, `MB_BAUD`, `MB_FLOAT_LOW_WORD_FIRST` and the `MB_REGS[]` list.
+* Unknown device: `mbread <id> <register> <count>` dumps registers as u16 / i16 and as float in both word
+  orders (a small built-in ModScan), to work out the right settings.
+
+### Relay test mode (Stage 3)
+
+Each relay follows its digital input, so every relay can be tested with a 24 V signal:
+
+```text
+ DI1 ON  ──► DO1 ON          DI1 OFF ──► DO1 OFF
+ DI2 ON  ──► DO2 ON          ...
+ DI8 ON  ──► DO8 ON          DI8 OFF ──► DO8 OFF
+
+ serial:  [DI] DI1 -> ON  (count 5)  -> DO ON
+```
+
+* On by default (`DO_MIRROR_DI_DEFAULT 1` in `config.h`). At boot the relays copy the current DI states.
+* `mirror 0` turns it off (relays keep their state, `do` commands work normally); `mirror 1` turns it back on.
+* While it is on, a manual `do` command is overridden at the next DI change.
+
 ---
 
 ## 9. MQTT topics and payload
 
-Every topic starts with `MQTT_PREFIX` (default `Org_sozo`) and the device ID
-(`mlp-` + last 3 bytes of the MAC, e.g. `mlp-a1678c`), so boards never collide
-with each other or with other teams on a shared broker.
+### Topic
 
 ```text
-Org_sozo/
-└── mlp-a1678c/
-    ├── telemetry    QoS 1            every 10 s (GSM 60 s)   full I/O snapshot
-    ├── status       QoS 1, retained  "online" on connect, "offline" = last will
-    └── info         QoS 0, retained  IP, signal, link, firmware, free heap
+Org_sozo/                    MQTT_PREFIX  (secrets.h)
+└── Ficus-GW/                MQTT_GROUP   (secrets.h)
+    ├── 98c377a1678c         hardware 1 — QoS 1, every 10 s (GSM 60 s)
+    └── <mac of hardware 2>  hardware 2
 ```
 
-**telemetry**
+* **One topic per board**, named after its MAC address (12 lowercase hex digits, no colons). The same value is the
+  `deviceID` and the MQTT client ID.
+* Subscribe to `Org_sozo/Ficus-GW/+` to receive every board.
+* **Online / offline:** no separate status topic. A board is offline when no message has arrived for 3 publish
+  intervals (30 s; 180 s on GSM).
+
+### Message (fixed format for the database)
 
 ```json
-{"seq":5,"ts":"2026-12-07T10:54:10Z","up":75,"link":"wifi",
- "ai":[{"ch":1,"raw":2457,"v":1.980,"ma":12.00,"val":50.00,"st":"OK"}, ... 8 channels],
- "di":[1,0,0,0,0,0,0,0],
- "dic":[42,0,0,0,0,0,0,0],
- "do":[0,0,0,0,0,0,0,0]}
+{"location":"Pune","name":"sozo","deviceID":"98c377a1678c","type":"Ficus-GW",
+ "timestamp":1796730038,"ip":"192.168.1.43","mac":"98:c3:77:a1:67:8c",
+ "imei":"","simnumber":"","sigQ":"",
+ "modbus":[{"id":1,"40100":230.12,"40102":231.05,"40104":229.87,"40114":1.25,"40116":1.31,
+            "40118":1.18,"40134":0.98,"40136":0.97,"40138":0.99}],
+ "AI1":12.00,"AI2":3.95,"AI3":7.49,"AI4":0.00,"AI5":0.00,"AI6":0.00,"AI7":0.00,"AI8":0.00,
+ "DI1":1,"DI2":0,"DI3":0,"DI4":0,"DI5":0,"DI6":0,"DI7":0,"DI8":0,
+ "DO1":1,"DO2":0,"DO3":0,"DO4":0,"DO5":0,"DO6":0,"DO7":0,"DO8":0}
 ```
 
-| Field | Meaning |
-| --- | --- |
-| `seq` | Message counter since boot (a gap = a lost message) |
-| `ts` | UTC time from NTP (falls back to the RTC) |
-| `up` | Seconds since boot |
-| `link` | `eth`, `wifi` or `gsm` |
-| `ai[]` | Per channel: raw count, volts, mA, scaled value, status |
-| `di[]` / `dic[]` | DI1–DI8 state (1 = ON) / rising-edge pulse counts |
-| `do[]` | DO1–DO8 relay state |
+About 550 bytes. **This format is fixed**: the database parser expects these keys in this order. Do not rename,
+reorder or add keys without agreeing it with the back-end first.
 
-**status** — `{"state":"online","link":"eth","fw":"0.2.0-dev"}` or `{"state":"offline"}`
+| Key | Type | Value |
+| --- | --- | --- |
+| `location` | string | Site (`DEVICE_LOCATION` in secrets.h), e.g. `Pune` |
+| `name` | string | Device / project name (`DEVICE_NAME`), e.g. `sozo` |
+| `deviceID` | string | MAC address, 12 lowercase hex digits; same as the topic |
+| `type` | string | `Ficus-GW` (`DEVICE_TYPE`) |
+| `timestamp` | int | Unix time in seconds, UTC, from the RTC. `0` = clock not set yet |
+| `ip` | string | IP address on the active link (`""` until connected) |
+| `mac` | string | MAC address with colons, lowercase |
+| `imei` | string | Modem IMEI — filled in GSM mode, `""` on Ethernet / WiFi |
+| `simnumber` | string | SIM card number (ICCID) — filled in GSM mode, `""` otherwise |
+| `sigQ` | string | Placeholder, always `""` for now (signal quality, to be defined) |
+| `modbus` | array | One object per Modbus device: `id` = slave ID, then one key per register number with its value (`null` = no valid reply). Registers set in `MB_REGS[]` in config.h |
+| `AI1`…`AI8` | number | Loop current in **mA**, 2 decimals (4–20 mA; < 3.6 = no sensor / open loop) |
+| `DI1`…`DI8` | 0 / 1 | 1 = 24 V present on the input |
+| `DO1`…`DO8` | 0 / 1 | 1 = relay energised |
 
-**info** — `{"ip":"192.168.1.44","signal_dbm":0,"link":"eth","fw":"0.2.0-dev","heap":263960}`
+There is no message counter in this format. To spot lost messages or restarts, the back-end can use the
+`timestamp` spacing (every 10 s, GSM 60 s). Everything else (scaled values, channel status, DI pulse counts,
+link type, signal) is shown only on the serial monitor (`table`, `mqtt`).
+
+### Timestamp
+
+```text
+ board online ──► NTP (pool.ntp.org) ──► sets DS3231 RTC in UTC   (at first fix, then every 6 h)
+                                                │
+ every message ◄── timestamp = RTC as Unix seconds ◄──┘   works offline / right after reboot
+```
+
+* The RTC holds **UTC**; the back-end converts to IST (+05:30) for display.
+* If the RTC was never set (or lost power with no backup battery) the NTP clock is used; if neither is available
+  yet, `timestamp` is `0`.
+* Set it by hand with `settime 2026-12-08 08:15:00` (UTC = IST minus 5:30).
 
 ---
 
@@ -405,6 +504,10 @@ Edit `include/secrets.h`:
 #define MQTT_USER    "<user>"
 #define MQTT_PASS    "<password>"
 #define MQTT_PREFIX  "Org_sozo"
+#define MQTT_GROUP   "Ficus-GW"
+#define DEVICE_LOCATION "Pune"
+#define DEVICE_NAME  "sozo"
+#define DEVICE_TYPE  "Ficus-GW"
 ```
 
 ### Build, flash, monitor
@@ -419,7 +522,7 @@ pio device monitor            # serial console, 115200
 
 ```bash
 # terminal: every message from every board
-mosquitto_sub -h <broker-ip> -p 1883 -u '<user>' -P '<password>' -t 'Org_sozo/#' -v
+mosquitto_sub -h <broker-ip> -p 1883 -u '<user>' -P '<password>' -t 'Org_sozo/Ficus-GW/#' -v
 ```
 
 Or connect **MQTT Explorer** with the same host, port, user and password (use a unique client ID).
@@ -436,12 +539,17 @@ Type in the serial monitor and press Enter.
 | `table` / `json` | Serial report format |
 | `rate <ms>` | Serial report period (100–60000) |
 | `do <1-8> <0\|1>` / `doall <0\|1>` | Switch a relay / all relays |
+| `mirror <0\|1>` | Relay test mode: DOn follows DIn (default on) |
 | `reset` | Clear DI pulse counters |
 | `scan` | I2C bus scan (expect 0x20, 0x21, 0x68) |
-| `time` / `settime YYYY-MM-DD HH:MM:SS` | Read / set the RTC |
+| `time` / `settime YYYY-MM-DD HH:MM:SS` | Read / set the RTC (UTC) |
 | `mode` / `mode <eth\|wifi\|gsm>` | Show / set link mode (restarts) |
-| `mqtt` | Link, IP, signal, modem state, MQTT state, sent / failed |
+| `mqtt` | Link, IP, signal, modem state, MQTT state, sent / failed, topic |
 | `at <AT command>` | Send an AT command to the N706 (GSM mode, before data call) |
+| `mb` | Modbus readings, OK / error count, last error per register |
+| `mbread <id> <reg> <n>` | Read n registers and show them in every format, e.g. `mbread 1 40100 4` |
+| `settings` | Stored site settings (passwords hidden) and the access point name |
+| `factory` | Erase stored settings, back to `secrets.h` defaults, restart |
 
 ---
 

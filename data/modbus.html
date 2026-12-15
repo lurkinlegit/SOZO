@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Ficus-GW · Modbus</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body class="loading">
+  <header class="top">
+    <span class="brand"><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg> Ficus-GW · Modbus</span>
+    <span class="right"><a href="#" id="logout" class="btn-ghost"><svg class="i" viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>Log out</a></span>
+  </header>
+  <nav class="tabs"><a href="index.html">Status</a><a href="settings.html">Settings</a><a href="modbus.html" class="active">Modbus</a></nav>
+  <main>
+    <!-- Field names must match the board's /api/modbus form fields - see README "Web pages and API" -->
+    <form id="form">
+      <section class="card">
+        <h2>RS485 line</h2>
+        <div class="grid3">
+          <div class="field">
+            <label>Baud rate</label>
+            <select id="baud_sel">
+              <option>1200</option><option>2400</option><option>4800</option><option>9600</option>
+              <option>19200</option><option>38400</option><option>57600</option><option>115200</option>
+              <option value="other">Other...</option>
+            </select>
+            <input name="baud" id="baud" type="number" min="1200" max="115200" style="display:none;margin-top:8px" placeholder="Baud rate">
+          </div>
+          <div class="field">
+            <label>Data bits</label>
+            <select name="data_bits"><option>8</option><option>7</option></select>
+          </div>
+          <div class="field">
+            <label>Parity</label>
+            <select name="parity"><option value="N">None</option><option value="E">Even</option><option value="O">Odd</option></select>
+          </div>
+          <div class="field">
+            <label>Stop bits</label>
+            <select name="stop_bits"><option>1</option><option>2</option></select>
+          </div>
+          <div class="field">
+            <label>Read every (s)</label>
+            <input name="poll_s" type="number" min="0.2" max="60" step="0.1">
+          </div>
+          <div class="field">
+            <label>Reply timeout (ms)</label>
+            <input name="timeout_ms" type="number" min="50" max="2000" step="10">
+          </div>
+        </div>
+        <small class="hint">Must match the device exactly. If the datasheet doesn't say: 9600, 8 data bits, no parity, 1 stop bit.</small>
+      </section>
+
+      <div id="groups"></div>
+
+      <div class="actions">
+        <button type="button" id="add" class="btn btn-sm"><svg class="i" viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>Add register group</button>
+        <button type="button" id="test" class="btn btn-sm"><svg class="i" viewBox="0 0 24 24"><polygon points="6 4 20 12 6 20 6 4"/></svg>Test read</button>
+      </div>
+
+      <section class="card" id="result_card" style="display:none">
+        <h2>Test read</h2>
+        <div id="result"></div>
+      </section>
+
+      <div class="savebar">
+        <button type="submit" id="save" class="btn"><svg class="i" viewBox="0 0 24 24"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>Save</button>
+        <div id="msg" class="msg"></div>
+      </div>
+    </form>
+
+    <!-- One register group. Copied by app.js for each group; "__" becomes the group number. -->
+    <template id="group_tpl">
+      <section class="card group">
+        <div class="ghead"><h2>Register group <span class="gno"></span></h2>
+          <button type="button" class="btn-link remove">Remove</button></div>
+        <div class="grid3">
+          <div class="field"><label>Slave ID (1-247)</label><input name="g__id" type="number" min="1" max="247" value="1"></div>
+          <div class="field">
+            <label>Register type</label>
+            <select name="g__type">
+              <option value="4">Holding register (03)</option>
+              <option value="3">Input register (04)</option>
+              <option value="0">Coil (01)</option>
+              <option value="1">Discrete input (02)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>Address style</label>
+            <select name="g__plc">
+              <option value="1">PLC (40001-style, starts at 1)</option>
+              <option value="0">Raw (as sent, starts at 0)</option>
+            </select>
+          </div>
+          <div class="field num">
+            <label>Data type</label>
+            <select name="g__dtype">
+              <option value="1">uint16 (16-bit, unsigned)</option>
+              <option value="0">int16 (16-bit, signed)</option>
+              <option value="3">uint32 (32-bit, unsigned)</option>
+              <option value="2">int32 (32-bit, signed)</option>
+              <option value="4">float32 (32-bit float)</option>
+            </select>
+          </div>
+          <div class="field order">
+            <label>Word order</label>
+            <select name="g__order">
+              <option value="0">ABCD (high word first)</option>
+              <option value="1">CDAB (low word first)</option>
+              <option value="2">BADC (bytes swapped)</option>
+              <option value="3">DCBA (all swapped)</option>
+            </select>
+          </div>
+          <div class="field num">
+            <label>Multiply by</label>
+            <input name="g__mf" type="number" step="any" value="1">
+          </div>
+        </div>
+        <div class="field addr">
+          <label>Addresses</label>
+          <input name="g__addr" placeholder="2008, 2026, 2129-2133">
+          <small class="hint">From the datasheet's register table. Separate with commas; use a dash for a range. Up to <span class="maxaddr">32</span> per group. A 32-bit value uses two registers: enter only the first.</small>
+        </div>
+        <small class="hint mfhint">Multiply by: leave 1 if the datasheet gives no factor. Use e.g. 0.1 when it says "in 0.1 V".</small>
+      </section>
+    </template>
+  </main>
+  <script src="app.js"></script>
+  <script>initModbus();</script>
+</body>
+</html>

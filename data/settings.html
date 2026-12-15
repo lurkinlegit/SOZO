@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Ficus-GW · Settings</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body class="loading">
+  <header class="top">
+    <span class="brand"><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg> Ficus-GW · Settings</span>
+    <span class="right"><a href="#" id="logout" class="btn-ghost"><svg class="i" viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>Log out</a></span>
+  </header>
+  <nav class="tabs"><a href="index.html">Status</a><a href="settings.html" class="active">Settings</a><a href="modbus.html">Modbus</a></nav>
+  <main>
+    <!-- Field "name"s must match the API keys - see README "Web pages and API" -->
+    <form id="form">
+      <section class="card">
+        <h2>Uplink</h2>
+        <div class="grid2">
+          <div class="field">
+            <label>Link mode</label>
+            <select name="link">
+              <option value="eth">Ethernet</option>
+              <option value="wifi">WiFi</option>
+              <option value="gsm">GSM</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>WiFi network</label>
+            <div class="row">
+              <select id="ssid_list"><option value="">Scanning...</option></select>
+              <button type="button" id="scan" class="btn btn-sm">Scan</button>
+            </div>
+            <input name="wifi_ssid" id="wifi_ssid" placeholder="Network name (hidden network)" style="display:none">
+            <small id="scan_msg" class="hint"></small>
+          </div>
+          <div class="field"><label>WiFi password</label><input name="wifi_pass" type="password" placeholder="unchanged"></div>
+          <div class="field"><label>GSM APN</label><input name="apn" placeholder="e.g. airteliot.com"></div>
+          <div class="field"><label>SIM PIN</label><input name="sim_pin" type="password" placeholder="unchanged / empty"></div>
+        </div>
+      </section>
+      <section class="card">
+        <h2>MQTT Broker</h2>
+        <div class="grid2">
+          <div class="field"><label>Broker URI</label><input name="mqtt_uri" placeholder="mqtt://host:1883"></div>
+          <div class="field"><label>Username</label><input name="mqtt_user"></div>
+          <div class="field"><label>Password</label><input name="mqtt_pass" type="password" placeholder="unchanged"></div>
+        </div>
+      </section>
+      <section class="card">
+        <h2>Payload</h2>
+        <div class="grid2">
+          <div class="field"><label>Location</label><input name="location"></div>
+          <div class="field"><label>Name</label><input name="name"></div>
+        </div>
+      </section>
+      <section class="card">
+        <h2>Login</h2>
+        <div class="grid2">
+          <div class="field"><label>Login password (user admin)</label><input name="admin_pass" type="password" placeholder="unchanged"></div>
+        </div>
+      </section>
+      <div class="savebar">
+        <button type="submit" id="save" class="btn"><svg class="i" viewBox="0 0 24 24"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>Save and restart</button>
+        <div id="msg" class="msg"></div>
+      </div>
+    </form>
+  </main>
+  <script src="app.js"></script>
+  <script>initSettings();</script>
+</body>
+</html>

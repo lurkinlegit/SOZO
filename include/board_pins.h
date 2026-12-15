@@ -29,9 +29,13 @@
 #define PIN_ETH_MISO    7
 #define PIN_ETH_CLK     15
 #define PIN_ETH_CS      16
-// N706 GSM modem (UART via TXS0102 level shifter)
-#define PIN_GSM_TXD     2       // ESP-UART-TXD -> modem RXD
-#define PIN_GSM_RXD     1       // ESP-UART-RXD <- modem TXD
+// N706 GSM modem (UART via TXS0102 level shifter, U16)
+// !! Board 1.0 wiring is crossed: the nets are named TXD-to-TX / RXD-to-RX, so
+//    IO2 ("ESP-UART-TXD") goes through U16 A1/B1 to the modem's MAIN_TXD (pin 18,
+//    an OUTPUT) and IO1 ("ESP-UART-RXD") to MAIN_RXD (pin 17, an INPUT).
+//    The ESP32 can put its UART on any pin, so the firmware swaps them instead:
+#define PIN_GSM_TXD     1       // IO1 -> U16 A2/B2 -> modem MAIN_RXD (pin 17)
+#define PIN_GSM_RXD     2       // IO2 <- U16 A1/B1 <- modem MAIN_TXD (pin 18)
 #define PIN_GSM_RESET   12      // UC_RESET   (drives transistor, active high)
 #define PIN_GSM_PWRKEY  13      // UC_PWRKEY  (drives transistor, active high)
 // RS485 (ADM3485)
