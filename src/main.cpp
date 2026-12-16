@@ -5,7 +5,8 @@
 //  * 8 x analog inputs  : MCP3208 (SPI)  -> raw, volts, mA, scaled value, status
 //  * 8 x digital inputs : TCA6408A U13 (I2C, INT on GPIO48) -> debounced state
 //                         + rising-edge pulse counter
-//  * 8 x relay outputs  : TCA6408A U14 (I2C) -> forced OFF at boot, test via serial
+//  * 8 x relay outputs  : TCA6408A U14 (I2C) -> forced OFF at boot, switched from
+//                         the cloud (do_cmd.cpp, MQTT <base>/cmd) or the serial console
 //  * DS3231 RTC         : timestamp (optional, auto-detected)
 //
 //  Everything is printed on the USB (CH340 -> UART0) serial monitor @115200.
@@ -15,16 +16,19 @@
 //  Serial goes to UART0 -> CH340G -> USB-C
 //
 //  Serial commands (type + Enter):  help | table | json | rate <ms> |
-//    do <1-8> <0|1> | doall <0|1> | scan | reset | time | settime YYYY-MM-DD HH:MM:SS
+//    do <1-8> <0|1> | doall <0|1> | cmd <frame|json> | crc <hex> | scan | reset |
+//    time | settime YYYY-MM-DD HH:MM:SS  ... (see printHelp)
 //
 //  FreeRTOS tasks (who runs what):
-//    io      core 1, prio 4  DI (5 ms / INT), AI (100 ms), relays, DI->DO mirror,
+//    io      core 1, prio 4  DI (5 ms / INT), AI (100 ms),
 //                            BOOT button + LEDs. Nothing else can hold it up.
 //    modbus  core 1, prio 3  RS485 polling (modbus_rtu.cpp)
-//    loop()  core 1, prio 1  serial console + report, MQTT uplink / GSM, NTP->RTC,
+//    loop()  core 1, prio 1  serial console + report, MQTT uplink, cloud relay
+//                            commands (do_cmd.cpp), NTP->RTC,
 //                            captive-portal DNS, restart after Save
 //    httpd   core 0, prio 2  web pages + API (webconfig.cpp, esp_http_server)
-//    + the core's own tasks: WiFi / TCP-IP, Ethernet, MQTT client, PPP.
+//    gsm     core 0, prio 1  GSM mode only: N706 AT commands (uplink.cpp)
+//    + the core's own tasks: WiFi / TCP-IP, Ethernet, MQTT client.
 //  Shared data: the I/O snapshot `io` and the I2C bus (expanders + RTC) are
 //  only touched while holding ioMtx (IoLock); readers take a copy (ioCopy()).
 //  The Modbus module has its own lock.
@@ -42,6 +46,7 @@
 #include "modbus_rtu.h"
 #include "settings.h"
 #include "webconfig.h"
+#include "do_cmd.h"
 #include <stdarg.h>
 #include <time.h>
 
@@ -257,13 +262,33 @@ static void setAllDO(bool on) {
   for (uint8_t i = 0; i < 8; i++) setDO(i, on);
 }
 
-// ---- Relay test mode: DOn follows DIn ----
-static volatile bool doMirror = DO_MIRROR_DI_DEFAULT;
-
-static void mirrorAllDO() {                    // copy all 8 DI states to the relays
+// ---- For the cloud commands (do_cmd.cpp) ----
+// Several relays in ONE expander write: for every bit set in mask,
+// DO(n+1) = bit n of values. bit 0 = DO1.
+static bool writeDoMask(uint8_t mask, uint8_t values) {
   IoLock l;
-  if (!doMirror || !io.doOk) return;
-  for (uint8_t i = 0; i < 8; i++) setDO(i, io.di[i]);
+  if (!io.doOk) return false;
+  uint8_t img = doShadow;
+  for (uint8_t i = 0; i < 8; i++) {
+    if (!((mask >> i) & 1)) continue;
+    if ((values >> i) & 1) img |=  (1 << DO_BIT[i]);
+    else                   img &= ~(1 << DO_BIT[i]);
+  }
+  if (!doExp.writeOutputs(img)) return false;
+  doShadow = img;
+  for (uint8_t i = 0; i < 8; i++) if ((mask >> i) & 1) io.doState[i] = (values >> i) & 1;
+  return true;
+}
+
+// Relay states read back from the expander's output register (bit 0 = DO1)
+static bool readDoStates(uint8_t& states) {
+  IoLock l;
+  if (!io.doOk) return false;
+  uint8_t img;
+  if (!doExp.readReg(TCA6408::OUTPUT_PORT, img)) return false;
+  states = 0;
+  for (uint8_t i = 0; i < 8; i++) if ((img >> DO_BIT[i]) & 1) states |= (1 << i);
+  return true;
 }
 
 // ----------------------------------------------------------------------------
@@ -311,10 +336,9 @@ static void serviceDigitalInputs(bool force) {
       if (rawBit) { diStable |= (1 << i); io.diCount[i]++; }
       else        { diStable &= ~(1 << i); }
       io.di[i] = rawBit;
-      bool mirrored = doMirror && setDO(i, rawBit);   // test mode: DOn follows DIn
       if (!jsonMode)
-        Serial.printf("[DI] DI%u -> %s  (count %lu)%s\n", i + 1, rawBit ? "ON" : "OFF",
-                      (unsigned long)io.diCount[i], mirrored ? (rawBit ? "  -> DO ON" : "  -> DO OFF") : "");
+        Serial.printf("[DI] DI%u -> %s  (count %lu)\n", i + 1, rawBit ? "ON" : "OFF",
+                      (unsigned long)io.diCount[i]);
     }
   }
   diLastRaw = logical;
@@ -500,7 +524,9 @@ static void printHelp() {
     "  rate <ms>             report period (100..60000)\n"
     "  do <1-8> <0|1>        switch a relay\n"
     "  doall <0|1>           switch all relays\n"
-    "  mirror <0|1>          relay test mode: DOn follows DIn (now overrides 'do')\n"
+    "  cmd <frame>           run a cloud relay command locally, e.g. cmd 01 05 00 02 FF 00 2D FA\n"
+    "  cmd {json}            same, with the full MQTT message, e.g. cmd {\"cmd\":\"01 05 00 02 FF 00 2D FA\",\"mid\":7}\n"
+    "  crc <hex>             append the Modbus CRC, e.g. crc 01 05 00 02 FF 00\n"
     "  reset                 clear DI pulse counters\n"
     "  scan                  I2C bus scan\n"
     "  time                  read RTC\n"
@@ -510,6 +536,7 @@ static void printHelp() {
     "  mqtt                  show link / MQTT status\n"
     "  at <command>          send an AT command to the GSM modem (GSM mode)\n"
     "  gsmprobe              find the modem's UART wiring and speed (GSM mode)\n"
+    "  gsmraw <0|1>          print every line the GSM modem sends ([RAW] ...)\n"
     "  mb                    Modbus settings, readings and errors\n"
     "  mbread <id> <reg> <n> read n registers, e.g. mbread 1 40100 4 (shows all formats)\n"
     "  settings              show stored settings (passwords hidden)\n"
@@ -525,14 +552,32 @@ static void handleCommand(char* line) {
     printMs = a; Serial.printf("OK rate %d ms\n", a);
   }
   else if (sscanf(line, "do %d %d", &a, &b) == 2 && a >= 1 && a <= 8) {
-    if (doMirror) Serial.println(F("note: mirror mode is ON - DI changes will override this"));
     Serial.println(setDO(a - 1, b != 0) ? "OK" : "ERR (DO expander not available)");
   }
   else if (sscanf(line, "doall %d", &a) == 1) { setAllDO(a != 0); Serial.println(F("OK")); }
-  else if (sscanf(line, "mirror %d", &a) == 1) {
-    doMirror = (a != 0);
-    if (doMirror) mirrorAllDO();
-    Serial.printf("OK relay test mode %s\n", doMirror ? "ON (DOn follows DIn)" : "OFF");
+  else if (sscanf(line, "gsmraw %d", &a) == 1) uplinkGsmRaw(a != 0);
+  else if (!strncmp(line, "cmd ", 4)) {
+    const char* arg = line + 4;
+    while (*arg == ' ') arg++;
+    if (*arg == '{') doCmdReceive(arg, strlen(arg));
+    else {
+      static uint32_t serialMid = 0;
+      char js[200];
+      int n = snprintf(js, sizeof(js), "{\"cmd\":\"%s\",\"mid\":\"serial-%lu\"}", arg, (unsigned long)++serialMid);
+      doCmdReceive(js, n);
+    }
+  }
+  else if (!strncmp(line, "crc ", 4)) {
+    uint8_t f[32];
+    size_t n = hexToBytes(line + 4, f, sizeof(f) - 2);
+    if (n < 2) Serial.println(F("ERR give hex bytes, e.g. crc 01 05 00 02 FF 00"));
+    else {
+      uint16_t c = modbusCrc16(f, n);
+      f[n] = c & 0xFF; f[n + 1] = c >> 8;
+      char hex[100];
+      bytesToHex(f, n + 2, hex, sizeof(hex));
+      Serial.printf("%s\n", hex);
+    }
   }
   else if (!strcmp(line, "reset")) { { IoLock l; memset(io.diCount, 0, sizeof(io.diCount)); } Serial.println(F("OK counters cleared")); }
   else if (!strcmp(line, "scan"))  i2cScan();
@@ -567,8 +612,8 @@ static void handleCommand(char* line) {
 }
 
 static void serviceSerial() {
-  static char buf[128];
-  static uint8_t len = 0;
+  static char buf[256];
+  static uint16_t len = 0;
   static bool inFirstWord = true;          // only the command word is lowercased,
   while (Serial.available()) {             // arguments (AT commands, APN) keep case
     char c = (char)Serial.read();
@@ -666,7 +711,7 @@ static void setupAdc() {
 #define MODBUS_TASK_PRIO  3
 #define TASK_STACK        4096
 
-// I/O: digital inputs (+ DI->DO mirror), analog inputs, BOOT button + LEDs.
+// I/O: digital inputs, analog inputs, BOOT button + LEDs.
 // Wakes every 1 ms; the services keep their own timing (DI 5 ms, AI 100 ms).
 static void ioTask(void*) {
   for (;;) {
@@ -703,11 +748,7 @@ void setup() {
   Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL, I2C_FREQ_HZ);
   i2cScan();
 
-  setupExpanders();
-  if (doMirror) {
-    mirrorAllDO();
-    Serial.println(F("[DO] relay test mode ON: DO1..DO8 follow DI1..DI8 ('mirror 0' to stop)"));
-  }
+  setupExpanders();                        // relays OFF
   setupAdc();
 
   io.rtcOk = i2cPresent(RTC_ADDR) && rtcRead(io.timestamp);
@@ -715,6 +756,13 @@ void setup() {
 
   modeSelectBegin(onLinkModeChanged);
   modbusBegin();                           // before the web server: it serves the Modbus tab
+
+  DoCmdHw cmdHw = {};                      // relay commands from the cloud (do_cmd.cpp)
+  cmdHw.writeDo    = writeDoMask;
+  cmdHw.readDo     = readDoStates;
+  cmdHw.nowUnix    = rtcReadEpoch;
+  cmdHw.publishAck = uplinkPublishAck;
+  doCmdBegin(cmdHw);
   webconfigBegin(modeSelectGet());         // configuration access point + web server task
   uplinkBegin(modeSelectGet());
 
@@ -733,6 +781,7 @@ void loop() {
   serviceReport();                         // serial table / json
   serviceSerial();                         // serial commands
   uplinkService();                         // MQTT telemetry, GSM bring-up
+  doCmdService();                          // relay commands from the cloud -> ACK
   serviceTimeSync();                       // NTP -> RTC (UTC)
   webconfigService();                      // captive-portal DNS, restart after Save
   delay(2);                                // let lower-priority work run

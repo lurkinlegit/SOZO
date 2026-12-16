@@ -75,11 +75,17 @@ static const uint8_t DO_BIT[8] = { 4, 5, 6, 7, 0, 1, 2, 3 };
 // PC817 pulls the expander pin LOW when the field input is energised.
 #define DI_ACTIVE_LOW        1
 
-// ---------------- Relay test mode (Stage 3) ----------------
-// 1 = each relay follows its digital input: DI1 ON -> DO1 ON, DI1 OFF -> DO1 OFF,
-//     ... DI8 -> DO8. Lets you test every relay with a 24 V signal.
-// Can be switched at run time with the serial command "mirror 0" / "mirror 1".
-#define DO_MIRROR_DI_DEFAULT 1
+// ---------------- Relay control from the cloud (do_cmd.cpp) ----------------
+// The cloud sends Modbus RTU frames on <prefix>/<group>/<deviceID>/cmd; this
+// board answers as Modbus slave CMD_SLAVE_ID for its own relays
+// (address 0..7 = DO1..DO8). Relays start OFF after every power-up / reset.
+#define CMD_SLAVE_ID         1        // slave ID the cloud uses for this board
+// Function 06 (Write Single Register): register CMD_DO_REG_BASE + 0..7 = DO1..DO8,
+// value 1 = ON, 0 = OFF.  e.g. 01 06 00 10 00 01 49 CF = DO1 ON (agreed frame)
+#define CMD_DO_REG_BASE      0x0010
+// Functions 05 / 0F / 01 (coils) use addresses 0..7 = DO1..DO8
+#define CMD_MAX_AGE_S        300      // reject commands whose "ts" is older (ret 7); needs RTC time
+#define CMD_QUEUE_LEN        4        // commands waiting to run (more -> ret 6)
 
 // ---------------- Modbus RTU master on RS485 ----------------
 // What to read is set on the web page (Modbus tab) and saved in flash. The

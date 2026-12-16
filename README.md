@@ -11,6 +11,7 @@ GSM (LTE)**. A built-in WiFi access point serves a web page for status and all s
 | Stage 2 (`v0.2.0-alpha.1`) | Link mode selection, MQTT uplink, fixed payload format | Done |
 | Stage 3 | Settings in flash, Modbus RTU, access point + web UI, relay test mode | Done, tested on board |
 | **`v0.3.0`** (current `main`) | FreeRTOS tasks, configurable Modbus tab, `esp_http_server` web UI, **GSM via the N706's own MQTT client** | Ethernet ✔, WiFi ✔, GSM ✔ (SIM, network, IP, MQTT login on board) |
+| `v0.4.0` (`feature/do-remote-control`) | **Relays controlled from the cloud** (Modbus frame over MQTT + ACK); DI→DO test mirror removed | In development |
 
 The repository is kept on **GitHub** and **mirrored to the company Gitea** with the same branches, tags and
 history. `main` is identical on both.
@@ -28,6 +29,7 @@ history. `main` is identical on both.
 7. [GSM: N706 modem MQTT over AT commands](#7-gsm-n706-modem-mqtt-over-at-commands)
 8. [Web page (access point)](#8-web-page-access-point)
 9. [Inputs and outputs](#9-inputs-and-outputs)
+9b. [Relay control from the cloud](#9b-relay-control-from-the-cloud)
 10. [Modbus RTU (RS485)](#10-modbus-rtu-rs485)
 11. [MQTT topics and payload](#11-mqtt-topics-and-payload)
 12. [Getting started](#12-getting-started)
@@ -116,6 +118,7 @@ SOZO/
 │   ├── settings.h            settings stored in flash (NVS)
 │   ├── webconfig.h           access point + web server
 │   ├── modbus_rtu.h          configurable Modbus RTU master
+│   ├── do_cmd.h              relay commands from the cloud (frames, ret codes)
 │   ├── uplink.h              network links + MQTT
 │   ├── secrets.example.h     template for credentials / first-boot defaults (committed)
 │   └── secrets.h             real WiFi / MQTT / APN / passwords        (NOT committed, .gitignore)
@@ -127,6 +130,7 @@ SOZO/
     ├── settings.cpp          load / save / factory reset of settings
     ├── webconfig.cpp         access point, captive portal, esp_http_server, JSON API, login sessions
     ├── modbus_rtu.cpp        Modbus engine (groups, data types, word orders, test read)
+    ├── do_cmd.cpp            cloud relay commands: check frame, queue, switch, read back, ACK
     └── uplink.cpp            Ethernet / WiFi (esp-mqtt) and GSM (N706 AT-command MQTT)
 ```
 
@@ -138,9 +142,9 @@ The work is split into FreeRTOS tasks, so a slow network or web request never de
 
 | Task | Core | Priority | Work |
 | --- | --- | --- | --- |
-| `io` | 1 | 4 | DI scan + debounce, AI sampling, relay mirror (DIn → DOn), BOOT button / LEDs |
+| `io` | 1 | 4 | DI scan + debounce, AI sampling, BOOT button / LEDs |
 | `modbus` | 1 | 3 | One Modbus request at a time, every address once per poll interval |
-| `loop()` | 1 | 1 | Serial console, serial report, MQTT telemetry (Ethernet / WiFi), NTP / RTC, restarts |
+| `loop()` | 1 | 1 | Serial console, serial report, MQTT telemetry (Ethernet / WiFi), cloud relay commands (`do_cmd.cpp`), NTP / RTC, restarts |
 | `httpd` | 0 | 2 | Web server (`esp_http_server`): pages + JSON API |
 | `gsm` | 0 | 1 | GSM mode only: drives the N706 with AT commands (wake, SIM, network, data, MQTT, publish) |
 
@@ -317,10 +321,92 @@ All APIs except login need a valid session. Unknown pages redirect to the home p
 
 ### Relay outputs
 
-* All relays are forced **OFF** at boot (output register written before the pins become outputs).
-* Serial: `do 3 1`, `do 3 0`, `doall 0`.
-* **Relay test mode** (default on, `DO_MIRROR_DI_DEFAULT 1`): each relay follows its digital input. `mirror 0`
-  turns it off; while on, a manual `do` is overridden at the next DI change.
+* All relays are forced **OFF** at boot and after every reset (output register written before the pins become
+  outputs).
+* In normal use the relays are switched **only from the cloud** (section 9b). Digital inputs are read and reported
+  but no longer drive the relays (the Stage 3 DI → DO test mirror was removed).
+* Serial, for bench tests: `do 3 1`, `do 3 0`, `doall 0`, or a full cloud command with `cmd …`.
+
+---
+
+## 9b. Relay control from the cloud
+
+```text
+ cloud UI ─► database ─► MQTT  <base>/cmd ─► (Ethernet / WiFi / GSM) ─► ESP32-S3
+                                                                          │ check JSON, hex, CRC, slave ID,
+                                                                          │ function, address, value, age
+                                                                          ▼
+                                             TCA6408A U14 ◄── one expander write, then read back
+                                                                          │
+ cloud UI ◄─ database ◄─ MQTT  <base>/cmd/ack ◄─────────────── {"mid":…,"ret":0…7,…}
+```
+
+`<base>` = `<MQTT_PREFIX>/<MQTT_GROUP>/<deviceID>`, e.g. `Org_sozo/Ficus_GW/98c377a1678c`.
+
+**Command** (cloud → board, QoS 1, not retained):
+
+```json
+{"cmd":"01 06 00 10 00 01 49 CF","ts":1797400000,"mid":1}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `cmd` | Modbus RTU frame in hex (spaces optional). The board is Modbus slave `CMD_SLAVE_ID` (1) for its own relays |
+| `ts` | Unix time (UTC) when the cloud created it. Older than `CMD_MAX_AGE_S` (300 s) → rejected (needs RTC time) |
+| `mid` | Message ID, copied into the ACK. A repeated `mid` is not run again; the first ACK is sent again |
+
+**Agreed frame — function 06 (Write Single Register)**: register `00 10` … `00 17` = DO1 … DO8
+(`CMD_DO_REG_BASE` = 0x0010), value `00 01` = ON, `00 00` = OFF.
+
+```text
+ 01    06    00 10    00 01    49 CF
+ ID    func  register value    CRC (low byte first)
+ board write  DO1      ON
+```
+
+| Relay | ON | OFF |
+| --- | --- | --- |
+| DO1 | `01 06 00 10 00 01 49 CF` | `01 06 00 10 00 00 88 0F` |
+| DO2 | `01 06 00 11 00 01 18 0F` | `01 06 00 11 00 00 D9 CF` |
+| DO3 | `01 06 00 12 00 01 E8 0F` | `01 06 00 12 00 00 29 CF` |
+| DO4 | `01 06 00 13 00 01 B9 CF` | `01 06 00 13 00 00 78 0F` |
+| DO5 | `01 06 00 14 00 01 08 0E` | `01 06 00 14 00 00 C9 CE` |
+| DO6 | `01 06 00 15 00 01 59 CE` | `01 06 00 15 00 00 98 0E` |
+| DO7 | `01 06 00 16 00 01 A9 CE` | `01 06 00 16 00 00 68 0E` |
+| DO8 | `01 06 00 17 00 01 F8 0E` | `01 06 00 17 00 00 39 CE` |
+
+**Also accepted** — standard coil functions (address `00 00` … `00 07` = DO1 … DO8):
+
+| Function | Frame | Example |
+| --- | --- | --- |
+| 05 Write Single Coil | `ID 05 00 aa FF 00` ON / `ID 05 00 aa 00 00` OFF + CRC | DO3 ON `01 05 00 02 FF 00 2D FA` |
+| 0F Write Multiple Coils | `ID 0F 00 aa 00 qq 01 bb` + CRC (bit 0 of `bb` = address `aa`) | all ON `01 0F 00 00 00 08 01 FF BE D5` |
+| 01 Read Coils | `ID 01 00 aa 00 qq` + CRC | read all `01 01 00 00 00 08 3D CC` |
+
+All OFF with 0F: `01 0F 00 00 00 08 01 00 FE 95`. Serial `crc <hex>` appends the CRC to any frame.
+
+**ACK** (board → cloud):
+
+```json
+{"mid":1,"ret":0,"resp":"01 06 00 10 00 01 49 CF","DO":[1,0,0,0,0,0,0,0]}
+```
+
+| `ret` | Meaning on this board |
+| --- | --- |
+| 0 | Success — relay(s) switched and confirmed by reading the expander back |
+| 1 | Payload error — not JSON, `cmd` missing or not hex |
+| 2 | Invalid Modbus CRC |
+| 3 | RS485 Timeout — not used (this path does not use RS485) |
+| 4 | Modbus exception — wrong slave ID, unsupported function, address not 0–7 or bad value (`resp` = exception frame) |
+| 5 | Hardware error — DO expander did not answer or the read-back differs (`resp` = exception 04) |
+| 6 | Queue full — more than `CMD_QUEUE_LEN` (4) commands waiting |
+| 7 | Too old — `ts` older than `CMD_MAX_AGE_S` |
+
+* `resp` = the normal Modbus reply (echo for writes, states for function 01); `DO` = the real relay states after the
+  command (bit order DO1 … DO8), so the UI does not have to wait for the next telemetry message.
+* `mid`: a number stays a number; anything else (e.g. `"001"`) is returned as a string.
+* Commands that arrive while the board is offline are lost (clean MQTT session); the cloud should treat a missing
+  ACK as "not done" and send again.
 
 ---
 
@@ -454,12 +540,14 @@ Type in the serial monitor and press Enter.
 | `table` / `json` | Serial report format |
 | `rate <ms>` | Serial report period (100–60000); `rate 60000` keeps the log readable while debugging |
 | `do <1-8> <0\|1>` / `doall <0\|1>` | Switch a relay / all relays |
-| `mirror <0\|1>` | Relay test mode: DOn follows DIn (default on) |
+| `cmd <frame>` | Run a cloud relay command locally, e.g. `cmd 01 05 00 02 FF 00 2D FA` (ACK printed and published) |
+| `cmd {json}` | Same with the full MQTT message, e.g. `cmd {"cmd":"01 05 00 02 FF 00 2D FA","mid":7}` |
+| `crc <hex>` | Append the Modbus CRC to a frame, e.g. `crc 01 05 00 02 FF 00` |
 | `reset` | Clear DI pulse counters |
 | `scan` | I2C bus scan (expect 0x20, 0x21, 0x68) |
 | `time` / `settime YYYY-MM-DD HH:MM:SS` | Read / set the RTC (UTC) |
 | `mode` / `mode <eth\|wifi\|gsm>` | Show / set link mode (restarts) |
-| `mqtt` | Link, IP, signal, modem step and speed, MQTT state, sent / failed, topic |
+| `mqtt` | Link, IP, signal, modem step and speed, MQTT state, sent / failed, telemetry and command topics |
 | `at <AT command>` | Send an AT command to the N706 and print the reply (GSM mode), e.g. `at AT+CSQ` |
 | `gsmprobe` | Send AT at every speed on both pin orders and print what comes back (GSM mode) |
 | `mb` | Modbus settings, readings, OK / error count |
@@ -534,6 +622,7 @@ v0.1.0 ── Stage 1 ── v0.2.0-alpha.1 ── feature/stage2-mqtt ── fe
 | --- | --- |
 | `main` | Always a working build — currently `v0.3.0` |
 | `gsm-modem-mqtt` | GSM via the N706 MQTT client, configurable Modbus, web UI (merged into `main`) |
+| `feature/do-remote-control` | Relay control from the cloud (`v0.4.0`, in development) |
 | `feature/web-ui`, `feature/stage3`, `feature/stage2-mqtt` | Earlier stages, all included in `main` |
 | `v0.1.0`, `v0.2.0-alpha.1`, `v0.3.0` | Release tags |
 
@@ -554,6 +643,6 @@ Workflow:
 | `sigQ` | Fill signal quality in the payload (agree the format with the back-end) |
 | Offline buffer | Keep telemetry while the link is down, send it when it returns |
 | DI events | Publish on every DI change, not only on the interval |
-| Remote commands | `cmd` topic for relays and settings (off by default) |
+| Relay state after power loss | Decide with the customer: always OFF (now) or restore the last cloud state |
 | Security | TLS (`mqtts://`, port 8883), one broker account per device, HTTPS / stronger AP defaults |
 | CAN | Driver for the SN65HVD231 port |
