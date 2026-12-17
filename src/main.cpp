@@ -447,6 +447,12 @@ static void jadd(char* buf, size_t len, size_t& o, const char* fmt, ...) {
 //    "timestamp":1796730038,"ip":"192.168.1.43","mac":"98:c3:77:a1:67:8c",
 //    "imei":"","simnumber":"","sigQ":"","modbus":[{"id":1,"40100":230.12,...},...],
 //    "AI1":12.00,...,"AI8":0.00,"DI1":0,...,"DI8":0,"DO1":0,...,"DO8":0}
+// Only what is being read is sent (config.h PAYLOAD_SKIP_*, all on by default):
+//   AIn only with a sensor connected, DIn / DOn only when ON (1). A missing key
+//   means: no sensor / OFF. Modbus: all configured addresses (value / null /
+//   "COM-ERROR"), key left out when none configured. Example with AI1, AI3, AI6
+//   and DO1 active and no Modbus configured:
+//   {...,"sigQ":"","AI1":5.78,"AI3":12.50,"AI6":18.90,"DO1":1}
 // AIn = loop current in mA. DIn / DOn = 0 or 1. timestamp = Unix seconds, UTC,
 // from the RTC (0 = time not set yet). imei / simnumber are read from the modem
 // in GSM mode, "" otherwise. sigQ is a placeholder. modbus = the addresses set
@@ -458,17 +464,36 @@ size_t buildTelemetryJson(char* buf, size_t len, uint32_t seq) {
   jadd(buf, len, o,
        "{\"location\":\"%s\",\"name\":\"%s\",\"deviceID\":\"%s\",\"type\":\"%s\","
        "\"timestamp\":%lu,\"ip\":\"%s\",\"mac\":\"%s\",\"imei\":\"%s\",\"simnumber\":\"%s\","
-       "\"sigQ\":\"\",\"modbus\":",
+       "\"sigQ\":\"\"",
        uplinkLocation(), uplinkDeviceName(), uplinkDeviceId(), uplinkDeviceType(),
        (unsigned long)rtcReadEpoch(), uplinkIp().c_str(), uplinkMac(),
        uplinkImei(), uplinkSimId());
-  // modbus: [{"id":10,"2008":231.5,...}] - one object per slave ID, keyed by the
-  // address as typed on the Modbus page; null = no valid reply from the device
-  if (o < len) o += modbusJson(buf + o, len - o);
-  if (o >= len) o = len - 1;
-  for (uint8_t i = 0; i < 8; i++) jadd(buf, len, o, ",\"AI%u\":%.2f", i + 1, io.ai[i].mA);
-  for (uint8_t i = 0; i < 8; i++) jadd(buf, len, o, ",\"DI%u\":%u", i + 1, io.di[i] ? 1 : 0);
-  for (uint8_t i = 0; i < 8; i++) jadd(buf, len, o, ",\"DO%u\":%u", i + 1, io.doState[i] ? 1 : 0);
+  // modbus: [{"id":10,"2008":231.5,"2026":null,"2042":"COM-ERROR"}] - one object
+  // per slave ID, every address configured on the Modbus page: value, null (device
+  // answered, register has no value) or "COM-ERROR" (could not be read). Left out
+  // only when no Modbus is configured.
+  if (o < len) {
+    size_t start = o;
+    jadd(buf, len, o, ",\"modbus\":");
+    if (o < len) o += modbusJson(buf + o, len - o);
+    if (o >= len) o = len - 1;
+    if (!strcmp(buf + start, ",\"modbus\":[]")) { o = start; buf[o] = 0; }
+  }
+  // Leave out what is not being read (config.h PAYLOAD_SKIP_*): an AI with no
+  // sensor, a DI / DO that is OFF. The back-end treats a missing key as such.
+  for (uint8_t i = 0; i < 8; i++) {
+    bool noSensor = io.ai[i].status == AI_OPEN || io.ai[i].status == AI_OFF;
+    if (PAYLOAD_SKIP_OPEN_AI && noSensor) continue;
+    jadd(buf, len, o, ",\"AI%u\":%.2f", i + 1, io.ai[i].mA);
+  }
+  for (uint8_t i = 0; i < 8; i++) {
+    if (PAYLOAD_SKIP_OFF_DI && !io.di[i]) continue;
+    jadd(buf, len, o, ",\"DI%u\":%u", i + 1, io.di[i] ? 1 : 0);
+  }
+  for (uint8_t i = 0; i < 8; i++) {
+    if (PAYLOAD_SKIP_OFF_DO && !io.doState[i]) continue;
+    jadd(buf, len, o, ",\"DO%u\":%u", i + 1, io.doState[i] ? 1 : 0);
+  }
   jadd(buf, len, o, "}");
   return o;
 }

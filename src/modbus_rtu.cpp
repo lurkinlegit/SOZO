@@ -26,7 +26,7 @@ struct MbPoint {
 static MbPoint  pts[MB_MAX_POINTS];
 static uint8_t  ptCount = 0;
 static double   values[MB_MAX_POINTS];
-static uint8_t  lastErr[MB_MAX_POINTS];         // 0 ok, 1 timeout, 2 CRC/frame, 3 exception, 4 not a number
+static uint8_t  lastErr[MB_MAX_POINTS];         // 0 ok, 1 timeout, 2 CRC/frame, 3 exception, 4 not a number, 5 not read yet
 static uint32_t okCount = 0, errCount = 0;
 
 // ---- poller state machine
@@ -38,7 +38,7 @@ static uint8_t  rx[48];
 static uint8_t  rxLen = 0;
 static bool     portOpen = false;
 
-static const char* ERR_NAME[] = { "ok", "timeout", "bad reply", "exception", "not a number" };
+static const char* ERR_NAME[] = { "ok", "timeout", "bad reply", "exception", "not a number", "not read yet" };
 
 // ---- FreeRTOS: the poller runs in the Modbus task, the web page (Test read,
 // Save) in the web server task, "mb" / "mbread" and the MQTT payload in loop().
@@ -294,7 +294,7 @@ static void buildPoints() {
       p.fc  = fcFor(g.regType);
       p.qty = isBits(g.regType) ? 1 : (is32(g.dataType) ? 2 : 1);
       modbusWireAddr(g, g.addr[k], p.wire);
-      lastErr[ptCount] = 1;                       // nothing read yet
+      lastErr[ptCount] = 5;                       // nothing read yet
       ptCount++;
     }
   }
@@ -394,8 +394,15 @@ void modbusService() {
   }
 }
 
-// [{"id":10,"2008":231.5,"2026":null},{"id":11,...}] - one object per slave ID,
-// in the order the IDs first appear in the groups.
+// [{"id":10,"2008":231.5,"2026":null,"2042":"COM-ERROR"},{"id":11,...}] -
+// one object per slave ID, in the order the IDs first appear in the groups.
+// Every configured address is listed:
+//   number       read OK
+//   null         device answered, but the register has no value (Modbus
+//                exception, e.g. illegal address), or not read yet after boot
+//   "COM-ERROR"  could not be read: no answer (timeout), CRC / frame error, or
+//                the data is not a valid number (wrong format)
+// No Modbus configured -> "[]".
 size_t modbusJson(char* out, size_t len) {
   MbLock l(pdMS_TO_TICKS(200));
   if (!l.ok) {                                     // a Test read holds the port: last values
@@ -421,7 +428,9 @@ size_t modbusJson(char* out, size_t len) {
       const MbPoint& p = pts[q];
       if (gMb.g[p.g].id != id) continue;
       char num[32];
-      if (lastErr[q] == 0) fmtNum(num, sizeof(num), values[q]); else strcpy(num, "null");
+      if (lastErr[q] == 0)                         fmtNum(num, sizeof(num), values[q]);
+      else if (lastErr[q] == 3 || lastErr[q] == 5) strcpy(num, "null");
+      else                                         strcpy(num, "\"COM-ERROR\"");
       snprintf(t, sizeof(t), ",\"%lu\":%s", (unsigned long)gMb.g[p.g].addr[p.k], num);
       add(t);
     }

@@ -75,6 +75,15 @@ static const uint8_t DO_BIT[8] = { 4, 5, 6, 7, 0, 1, 2, 3 };
 // PC817 pulls the expander pin LOW when the field input is energised.
 #define DI_ACTIVE_LOW        1
 
+// ---------------- MQTT payload: leave out what is not being read ----------------
+// 1 = leave the key out of the telemetry message, 0 = always send it.
+// The back-end must treat a missing key as "no sensor" (AI) or "OFF" (DI / DO).
+// Modbus: every address configured on the web page is always sent (value, null
+// or "COM-ERROR"); "modbus" is left out only when no Modbus is configured.
+#define PAYLOAD_SKIP_OPEN_AI     1    // AIn with no sensor (below AI_OPEN_MA) or disabled in AI_CFG
+#define PAYLOAD_SKIP_OFF_DI      1    // DIn that is OFF
+#define PAYLOAD_SKIP_OFF_DO      1    // DOn that is OFF
+
 // ---------------- Relay control from the cloud (do_cmd.cpp) ----------------
 // The cloud sends Modbus RTU frames on <prefix>/<group>/<deviceID>/cmd; this
 // board answers as Modbus slave CMD_SLAVE_ID for its own relays

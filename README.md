@@ -11,7 +11,7 @@ GSM (LTE)**. A built-in WiFi access point serves a web page for status and all s
 | Stage 2 (`v0.2.0-alpha.1`) | Link mode selection, MQTT uplink, fixed payload format | Done |
 | Stage 3 | Settings in flash, Modbus RTU, access point + web UI, relay test mode | Done, tested on board |
 | **`v0.3.0`** (current `main`) | FreeRTOS tasks, configurable Modbus tab, `esp_http_server` web UI, **GSM via the N706's own MQTT client** | Ethernet ✔, WiFi ✔, GSM ✔ (SIM, network, IP, MQTT login on board) |
-| `v0.4.0` (`feature/do-remote-control`) | **Relays controlled from the cloud** (Modbus frame over MQTT + ACK); DI→DO test mirror removed | In development |
+| `v0.4.0` (`feature/DO-remote-control`) | **Relays controlled from the cloud** (Modbus frame over MQTT + ACK); DI→DO test mirror removed | In development |
 
 The repository is kept on **GitHub** and **mirrored to the company Gitea** with the same branches, tags and
 history. `main` is identical on both.
@@ -341,7 +341,7 @@ All APIs except login need a valid session. Unknown pages redirect to the home p
  cloud UI ◄─ database ◄─ MQTT  <base>/cmd/ack ◄─────────────── {"mid":…,"ret":0…7,…}
 ```
 
-`<base>` = `<MQTT_PREFIX>/<MQTT_GROUP>/<deviceID>`, e.g. `Org_sozo/Ficus_GW/98c377a1678c`.
+`<base>` = `<MQTT_PREFIX>/<MQTT_GROUP>/<deviceID>`, e.g. `Org_sozo/Ficus-GW/98c377a1678c`.
 
 **Command** (cloud → board, QoS 1, not retained):
 
@@ -423,8 +423,9 @@ web page and saved in flash (NVS namespace `mbcfg`), so a new meter or PLC needs
 
 ```text
  every poll interval:  one request at a time, every address once (FreeRTOS "modbus" task)
-   ├─ reply OK  ─► value × mf ─► "2008": 231.5   in the next MQTT message
-   └─ timeout / CRC / exception ─► null
+   ├─ reply OK          ─► value × mf  ─► "2008": 231.5     in the next MQTT message
+   ├─ Modbus exception  ─► null                         (register has no value)
+   └─ timeout / CRC / not a number ─► "COM-ERROR"       (could not be read)
 ```
 
 * **Test read** on the web page reads the groups once and shows each value, without saving.
@@ -454,18 +455,37 @@ Org_sozo/                    MQTT_PREFIX  (secrets.h)
 
 ### Message (fixed format for the database)
 
+**Only what is being read is sent.** Keys for analog inputs with nothing connected and for digital inputs / relays
+that are OFF are left out. Every Modbus address configured on the web page is always sent:
+
 ```json
-{"location":"Pune","name":"sozo","deviceID":"98c377a1678c","type":"Ficus-GW",
- "timestamp":1796730038,"ip":"10.109.5.144","mac":"98:c3:77:a1:67:8c",
+{"location":"Pune","name":"SOZO","deviceID":"98c377a1678c","type":"Ficus-GW",
+ "timestamp":1797490675,"ip":"10.109.5.144","mac":"98:c3:77:a1:67:8c",
  "imei":"867730089888444","simnumber":"8991900992665549342F","sigQ":"",
- "modbus":[{"id":1,"40100":230.12,"40102":231.05,"40104":229.87}],
- "AI1":12.00,"AI2":3.95,"AI3":7.49,"AI4":0.00,"AI5":0.00,"AI6":0.00,"AI7":0.00,"AI8":0.00,
- "DI1":1,"DI2":0,"DI3":0,"DI4":0,"DI5":0,"DI6":0,"DI7":0,"DI8":0,
- "DO1":1,"DO2":0,"DO3":0,"DO4":0,"DO5":0,"DO6":0,"DO7":0,"DO8":0}
+ "modbus":[{"id":1,"40001":null,"40100":230.12,"40102":"COM-ERROR"}],
+ "AI1":5.78,"AI3":12.50,"AI6":18.90,"DI4":1,"DO1":1}
 ```
 
-**This format is fixed**: the database parser expects these keys in this order. Do not rename, reorder or add
-keys without agreeing it with the back-end first. Maximum size `TELEMETRY_MAX` = 3072 bytes.
+| Group | Sent | Left out | Missing key means |
+| --- | --- | --- | --- |
+| `AI1`…`AI8` | Sensor connected (≥ `AI_OPEN_MA`, 3.6 mA) | No sensor / wire break, or disabled in `AI_CFG` | No sensor |
+| `DI1`…`DI8` | Input ON (`1`) | Input OFF | OFF (0) |
+| `DO1`…`DO8` | Relay ON (`1`) | Relay OFF | OFF (0) |
+| `modbus` | Whenever Modbus is configured on the web page (every configured address) | No Modbus configured | No Modbus configured |
+
+**Modbus values:**
+
+| Value | Meaning |
+| --- | --- |
+| number, e.g. `230.12` | Register read OK (× `mf`) |
+| `null` | Device answered, but the register has no value (Modbus exception, e.g. illegal address), or not read yet after boot |
+| `"COM-ERROR"` | Could not be read: no answer (timeout), CRC / frame error, or the data is not a valid number (wrong data type / word order) |
+
+The AI, DI and DO groups each have a switch in `config.h` (`PAYLOAD_SKIP_OPEN_AI`, `PAYLOAD_SKIP_OFF_DI`,
+`PAYLOAD_SKIP_OFF_DO`): set it to `0` to always send all keys of that group again.
+
+The order of the keys that are present is fixed: the header fields, `modbus`, then AI, DI, DO in channel order.
+Do not rename or reorder keys without agreeing it with the back-end first. Maximum size `TELEMETRY_MAX` = 3072 bytes.
 
 | Key | Type | Value |
 | --- | --- | --- |
@@ -477,10 +497,10 @@ keys without agreeing it with the back-end first. Maximum size `TELEMETRY_MAX` =
 | `mac` | string | MAC address with colons, lowercase |
 | `imei`, `simnumber` | string | Modem IMEI and SIM ICCID in GSM mode, `""` otherwise |
 | `sigQ` | string | Placeholder, always `""` for now |
-| `modbus` | array | One object per slave ID: `id`, then one key per address **exactly as typed** on the Modbus tab; `null` = no valid reply |
-| `AI1`…`AI8` | number | Loop current in **mA**, 2 decimals |
-| `DI1`…`DI8` | 0 / 1 | Input state |
-| `DO1`…`DO8` | 0 / 1 | 1 = relay energised |
+| `modbus` | array | One object per slave ID: `id`, then one key per address **exactly as typed** on the Modbus tab; value, `null` or `"COM-ERROR"` |
+| `AI1`…`AI8` | number | Loop current in **mA**, 2 decimals (only channels with a sensor) |
+| `DI1`…`DI8` | 1 | Present only when the input is ON |
+| `DO1`…`DO8` | 1 | Present only when the relay is energised |
 
 ### Timestamp
 
@@ -622,7 +642,7 @@ v0.1.0 ── Stage 1 ── v0.2.0-alpha.1 ── feature/stage2-mqtt ── fe
 | --- | --- |
 | `main` | Always a working build — currently `v0.3.0` |
 | `gsm-modem-mqtt` | GSM via the N706 MQTT client, configurable Modbus, web UI (merged into `main`) |
-| `feature/do-remote-control` | Relay control from the cloud (`v0.4.0`, in development) |
+| `feature/DO-remote-control` | Relay control from the cloud (`v0.4.0`, in development) |
 | `feature/web-ui`, `feature/stage3`, `feature/stage2-mqtt` | Earlier stages, all included in `main` |
 | `v0.1.0`, `v0.2.0-alpha.1`, `v0.3.0` | Release tags |
 
