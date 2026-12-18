@@ -12,6 +12,8 @@
 //   GET  /api/modbus            Modbus line + register groups    (login)
 //   POST /api/modbus            save, used at once (no restart)  (login)
 //   POST /api/modbus/test       read the form's groups once      (login)
+//   GET  /api/ai                analog inputs: enable, min, max  (login)
+//   POST /api/ai                save, used at once (no restart)  (login)
 
 // Where the page runs:
 //  - on the board (http://192.168.4.1)       -> real data from /api/... (login needed)
@@ -23,21 +25,20 @@ const API   = '';
 
 const SAMPLE_STATUS = {
   link: 'wifi', mqtt: true, ap: 'Ficus-GW-a1678c', fw: '0.2.0-dev',
+  // per channel: count 0..100 (= 4..20 mA, sent to MQTT), value = sensor reading between min and max
   ai: [
-    { name: 'AI1', value: 50.0,  unit: '%',   lo: 0, hi: 100, status: 'OK' },
-    { name: 'AI2', value: 0,     unit: '%',   lo: 0, hi: 100, status: 'OPEN' },
-    { name: 'AI3', value: 3.43,  unit: 'bar', lo: 0, hi: 10,  status: 'OK' },
-    { name: 'AI4', value: 0, unit: '%', lo: 0, hi: 100, status: 'OPEN' }, { name: 'AI5', value: 0, unit: '%', lo: 0, hi: 100, status: 'OPEN' },
-    { name: 'AI6', value: 0, unit: '%', lo: 0, hi: 100, status: 'OPEN' }, { name: 'AI7', value: 0, unit: '%', lo: 0, hi: 100, status: 'OPEN' },
-    { name: 'AI8', value: 0, unit: '%', lo: 0, hi: 100, status: 'OPEN' }
+    { en: 1, mA: 12.00, count: 50.00, value: 10.00, min: -50, max: 70, status: 'OK' },
+    { en: 1, mA: 0.00,  count: 0,     value: 0,     min: 0,   max: 100, status: 'OPEN' },
+    { en: 1, mA: 8.00,  count: 25.00, value: 2.50,  min: 0,   max: 10,  status: 'OK' },
+    { en: 0, mA: 0, count: 0, value: 0, min: 0, max: 100, status: 'OFF' }, { en: 0, mA: 0, count: 0, value: 0, min: 0, max: 100, status: 'OFF' },
+    { en: 0, mA: 0, count: 0, value: 0, min: 0, max: 100, status: 'OFF' }, { en: 0, mA: 0, count: 0, value: 0, min: 0, max: 100, status: 'OFF' },
+    { en: 0, mA: 0, count: 0, value: 0, min: 0, max: 100, status: 'OFF' }
   ],
   payload: {
     location: 'Pune', name: 'sozo', deviceID: '98c377a1678c', type: 'Ficus-GW',
     timestamp: 1796730038, ip: '192.168.1.44', mac: '98:c3:77:a1:67:8c', imei: '', simnumber: '', sigQ: '',
-    modbus: [{ id: 1, '40100': 240.98, '40102': 240.88, '40104': 240.66, '40114': 0, '40116': 0, '40118': 0, '40134': 0, '40136': null, '40138': 0 }],
-    AI1: 12.0, AI2: 3.95, AI3: 7.49, AI4: 0, AI5: 0, AI6: 0, AI7: 0, AI8: 0,
-    DI1: 1, DI2: 0, DI3: 0, DI4: 0, DI5: 0, DI6: 0, DI7: 0, DI8: 0,
-    DO1: 1, DO2: 0, DO3: 0, DO4: 0, DO5: 0, DO6: 0, DO7: 0, DO8: 0
+    modbus: [{ id: 1, '40100': 240.98, '40102': 240.88, '40104': 240.66, '40136': null, '40138': 'COM-ERROR' }],
+    AI1: 50.00, AI3: 25.00, DI1: 1, DO1: 1          // only what is being read is sent
   }
 };
 const SAMPLE_SETTINGS = {
@@ -52,6 +53,11 @@ const SAMPLE_MODBUS = {
   ]
 };
 
+const SAMPLE_AI = { ch: [
+  { en: 1, min: -50, max: 70 }, { en: 1, min: 0, max: 100 }, { en: 1, min: 0, max: 10 }, { en: 0, min: 0, max: 100 },
+  { en: 0, min: 0, max: 100 }, { en: 0, min: 0, max: 100 }, { en: 0, min: 0, max: 100 }, { en: 0, min: 0, max: 100 }
+] };
+
 const SAMPLE_WIFI = [
   { ssid: 'office-wifi', rssi: -48, secure: true },
   { ssid: 'Plant-Floor-2', rssi: -63, secure: true },
@@ -64,7 +70,7 @@ const $ = id => document.getElementById(id);
 const page = () => location.pathname.split('/').pop() || 'index.html';
 
 // Only our own pages are allowed as a return address after login
-const PAGES = ['index.html', 'settings.html', 'modbus.html'];
+const PAGES = ['index.html', 'settings.html', 'analog.html', 'modbus.html'];
 function nextPage(fallback) {
   const n = new URLSearchParams(location.search).get('next');
   return PAGES.includes(n) ? n : fallback;
@@ -125,26 +131,23 @@ async function initStatus() {
       kv('Firmware', esc(d.fw)) +
       kv('Time (UTC)', p.timestamp ? new Date(p.timestamp * 1000).toISOString().replace('T', ' ').slice(0, 19) : 'not set');
 
-    // Each channel: mA (what MQTT sends), a bar, and the scaled value from config.h
-    // (AI_CFG: e.g. 4 mA = 0, 20 mA = 100 %). d.ai is missing on older firmware.
+    // Each channel: mA, a bar and the count 0..100 (what MQTT sends; 4 mA = 0, 20 mA = 100).
+    // The sensor value (min..max from the Analog tab) is in the tooltip.
     let ai = '';
     for (let i = 1; i <= 8; i++) {
-      const mA = Number(p['AI' + i]) || 0;
-      const sc = d.ai && d.ai[i - 1];
-      let w, c = '', right = '';
-      if (sc) {
-        const span = (sc.hi - sc.lo) || 1;
-        w = Math.max(0, Math.min(100, (sc.value - sc.lo) / span * 100));
-        if (sc.status === 'OPEN') { c = 'low'; right = '<span class="tag bad">wire break</span>'; }
-        else if (sc.status === 'OVER') { c = 'high'; right = '<span class="tag bad">over range</span>'; }
-        else if (sc.status === 'OFF') { c = 'low'; right = '<span class="muted">off</span>'; }
-        else right = `<b>${fmtScaled(sc.value)}</b> ${esc(sc.unit)}`;
-      } else {
-        w = Math.max(0, Math.min(100, mA / 20 * 100));
-        c = mA < 3.8 ? 'low' : mA > 20.5 ? 'high' : '';
-      }
-      ai += `<div class="r"><span>AI${i}: <b>${mA.toFixed(2)} mA</b></span>` +
-            `<div class="bar"><i class="${c}" style="width:${w}%"></i></div><span class="sv">${right}</span></div>`;
+      // older firmware sends no "en" / "count" / "mA": fall back to the payload value
+      const raw = (d.ai && d.ai[i - 1]) || {};
+      const a = { en: raw.en === undefined ? 1 : raw.en, status: raw.status || 'OPEN',
+                  mA: Number(raw.mA) || 0, count: Number(raw.count !== undefined ? raw.count : p['AI' + i]) || 0,
+                  value: Number(raw.value) || 0, min: raw.min, max: raw.max };
+      let c = '', right;
+      if (!a.en || a.status === 'OFF') { c = 'low'; right = '<span class="muted">off</span>'; }
+      else if (a.status === 'OPEN') { c = 'low'; right = '<span class="tag bad">wire break</span>'; }
+      else if (a.status === 'OVER') { c = 'high'; right = '<span class="tag bad">over range</span>'; }
+      else right = `<b>${a.count.toFixed(2)}</b>`;
+      const tip = a.en ? `title="sensor value ${fmtScaled(a.value)} (range ${a.min} to ${a.max})"` : '';
+      ai += `<div class="r" ${tip}><span>AI${i}: <b>${a.en ? a.mA.toFixed(2) + ' mA' : '-'}</b></span>` +
+            `<div class="bar"><i class="${c}" style="width:${a.en ? a.count : 0}%"></i></div><span class="sv">${right}</span></div>`;
     }
     $('ai').innerHTML = ai;
 
@@ -160,7 +163,8 @@ async function initStatus() {
     (p.modbus || []).forEach(dev => {
       m += `<div style="grid-column:1/-1">Slave ID: <b>${dev.id}</b></div>`;
       for (const k in dev) if (k !== 'id')
-        m += dev[k] === null ? `<div>${k}: <span class="bad">no reply</span></div>` : kv(k, dev[k]);
+        m += dev[k] === null ? `<div>${k}: <span class="muted">no value</span></div>`
+           : dev[k] === 'COM-ERROR' ? `<div>${k}: <span class="bad">COM-ERROR</span></div>` : kv(k, dev[k]);
     });
     $('mb').innerHTML = m || '<div>No registers set - see the Modbus tab</div>';
   };
@@ -172,6 +176,86 @@ async function initStatus() {
   };
   tick();
   if (!DEMO) setInterval(tick, 3000);
+}
+
+// ---------------------------------------------------------------- analog tab
+// Per input: enable switch, min (sensor value at 4 mA), max (at 20 mA) and the
+// live count 0..100. Saved with POST /api/ai, used at once (no restart).
+async function initAnalog() {
+  demoBanner();
+  logoutButton();
+  let cfg;
+  try { cfg = LOCAL ? SAMPLE_AI : await api('/api/ai'); }          // 401 -> login page
+  catch (e) {
+    document.body.classList.remove('loading');
+    if (e.message === 'login required') return;
+    $('rows').innerHTML = '<tr><td colspan="5" class="empty bad">Analog settings not available: ' + esc(e.message) +
+      '.<br>The board runs older firmware - upload the new firmware (Upload), not only the web pages.</td></tr>';
+    $('save').disabled = true;
+    return;
+  }
+  if (!cfg || !Array.isArray(cfg.ch)) cfg = { ch: [] };
+  document.body.classList.remove('loading');
+
+  let rows = '';
+  for (let i = 1; i <= 8; i++) {
+    const c = cfg.ch[i - 1] || { en: 0, min: 0, max: 100 };
+    rows += `<tr id="row${i}" class="${c.en ? '' : 'off'}"><td><b>AI${i}</b></td>` +
+            `<td><label class="toggle"><input type="checkbox" name="en${i}" ${c.en ? 'checked' : ''}><span></span></label></td>` +
+            `<td><input type="number" step="any" name="min${i}" value="${c.min}"></td>` +
+            `<td><input type="number" step="any" name="max${i}" value="${c.max}"></td>` +
+            `<td class="cnt" id="cnt${i}"><span class="muted">-</span></td></tr>`;
+  }
+  $('rows').innerHTML = rows;
+  const f = $('form');
+  for (let i = 1; i <= 8; i++)
+    f.elements['en' + i].onchange = ev => $('row' + i).classList.toggle('off', !ev.target.checked);
+
+  // live count (does not touch what is being typed)
+  const tick = async () => {
+    let d;
+    try { d = LOCAL ? SAMPLE_STATUS : await api('/api/status'); }
+    catch (e) { $('upd').textContent = 'Board not reachable - retrying'; return; }
+    for (let i = 1; i <= 8; i++) {
+      const a = d.ai && d.ai[i - 1], el = $('cnt' + i);
+      if (!el) continue;
+      if (!a || !a.en || a.status === 'OFF' || a.count === undefined) el.innerHTML = '<span class="muted">off</span>';
+      else if (a.status === 'OPEN') el.innerHTML = '<span class="tag bad">wire break</span>';
+      else el.innerHTML = `<b>${a.count.toFixed(2)}</b><small>${fmtScaled(a.value)} · ${a.mA.toFixed(2)} mA` +
+                          `${a.status === 'OVER' ? ' · over range' : ''}</small>`;
+    }
+    $('upd').textContent = 'Count updated ' + new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  };
+  tick();
+  if (!LOCAL) setInterval(tick, 3000);
+
+  f.onsubmit = async ev => {
+    ev.preventDefault();
+    const body = new URLSearchParams();
+    for (let i = 1; i <= 8; i++) {
+      const en = f.elements['en' + i].checked, lo = f.elements['min' + i].value.trim(), hi = f.elements['max' + i].value.trim();
+      if (en) {
+        if (lo === '' || hi === '' || isNaN(Number(lo)) || isNaN(Number(hi))) {
+          $('msg').innerHTML = `<span class="bad">AI${i}: enter a number for min and max</span>`; return;
+        }
+        if (Number(lo) === Number(hi)) { $('msg').innerHTML = `<span class="bad">AI${i}: min and max must be different</span>`; return; }
+      }
+      body.append('en' + i, en ? '1' : '0');
+      body.append('min' + i, lo);
+      body.append('max' + i, hi);
+    }
+    if (LOCAL) { $('msg').innerHTML = '<span class="ok">Preview only - nothing saved</span>'; return; }
+    $('save').disabled = true;
+    $('msg').textContent = 'Saving...';
+    try {
+      await api('/api/ai', { method: 'POST', body });
+      $('msg').innerHTML = '<span class="ok">Saved. Used from the next reading on - no restart needed.</span>';
+      tick();
+    } catch (e) {
+      $('msg').innerHTML = '<span class="bad">Not saved: ' + esc(e.message) + '</span>';
+    }
+    $('save').disabled = false;
+  };
 }
 
 // ---------------------------------------------------------------- login page

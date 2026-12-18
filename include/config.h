@@ -32,39 +32,17 @@
 // ---------------- Analog front-end ----------------
 // Each AI: terminal -> R73(15R) + R89(150R) to ANG-GND, signal taken from top.
 #define AI_SHUNT_OHMS        165.0f
-// Only used for AI_MODE_VOLTAGE (if the board is re-populated as a divider).
-#define AI_VOLT_DIVIDER_GAIN 1.0f
-
 #define AI_OPEN_MA           3.6f     // < 3.6 mA on 4-20 mA loop => wire break
 #define AI_SAT_RAW           4090     // >= this => ADC saturated (>~20 mA)
 
-enum AiMode : uint8_t {
-  AI_MODE_4_20MA = 0,   // value scaled 4..20 mA -> engLo..engHi
-  AI_MODE_0_20MA,       // value scaled 0..20 mA -> engLo..engHi
-  AI_MODE_VOLTAGE,      // value scaled 0..ADC_VREF*gain -> engLo..engHi
-  AI_MODE_RAW,          // value = raw counts
-  AI_MODE_DISABLED
-};
-
-struct AiChannelCfg {
-  const char* name;
-  AiMode      mode;
-  float       engLo;    // engineering value at 4 mA (or 0 mA / 0 V)
-  float       engHi;    // engineering value at 20 mA (or full scale)
-  const char* unit;
-};
-
-// Edit per site: name, mode, range, unit
-static const AiChannelCfg AI_CFG[8] = {
-  { "AI1", AI_MODE_4_20MA, 0.0f, 100.0f, "%"   },
-  { "AI2", AI_MODE_4_20MA, 0.0f, 100.0f, "%"   },
-  { "AI3", AI_MODE_4_20MA, 0.0f, 100.0f, "%"   },
-  { "AI4", AI_MODE_4_20MA, 0.0f, 100.0f, "%"   },
-  { "AI5", AI_MODE_4_20MA, 0.0f, 100.0f, "%"   },
-  { "AI6", AI_MODE_4_20MA, 0.0f, 100.0f, "%"   },
-  { "AI7", AI_MODE_4_20MA, 0.0f, 100.0f, "%"   },
-  { "AI8", AI_MODE_4_20MA, 0.0f, 100.0f, "%"   },
-};
+// Per-channel settings (enable, min, max) are set on the web page "Analog" tab
+// and stored in flash (ai_cfg.cpp). These are the values before anything was
+// saved, and after "factory":
+//   min = sensor value at 4 mA, max = sensor value at 20 mA
+//   count (MQTT) = 0 at 4 mA ... 100 at 20 mA
+#define AI_DEFAULT_ENABLED   1
+#define AI_DEFAULT_MIN       0.0f
+#define AI_DEFAULT_MAX       100.0f
 
 // ---------------- Expander bit maps (from DI EXP / DO EXP sheets) ----------------
 // DI1..DI8 -> TCA6408A U13 port bit  (DI1=P7 ... DI8=P0)

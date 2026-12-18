@@ -47,6 +47,7 @@
 #include "settings.h"
 #include "webconfig.h"
 #include "do_cmd.h"
+#include "ai_cfg.h"
 #include <stdarg.h>
 #include <time.h>
 
@@ -58,8 +59,9 @@ enum AiStatus : uint8_t { AI_OK = 0, AI_OPEN, AI_OVER, AI_OFF };
 struct AiReading {
   uint16_t raw;       // 0..4095 (averaged)
   float    volts;     // at ADC pin
-  float    mA;        // loop current (current modes)
-  float    value;     // engineering value
+  float    mA;        // loop current
+  float    count;     // 0..100 = 4..20 mA (sent to MQTT)
+  float    value;     // sensor value: min..max from the Analog tab (web page)
   AiStatus status;
 };
 
@@ -355,10 +357,10 @@ static void serviceAnalogInputs() {
   IoLock l;                                  // ~4 ms for 8 x 16 conversions
 
   for (uint8_t ch = 0; ch < 8; ch++) {
-    const AiChannelCfg& c = AI_CFG[ch];
+    const AiUserCfg c = aiCfgGet(ch);              // enable / min / max from the Analog tab
     AiReading& r = io.ai[ch];
 
-    if (c.mode == AI_MODE_DISABLED) { r = { 0, 0, 0, 0, AI_OFF }; continue; }
+    if (!c.en) { r = { 0, 0, 0, 0, 0, AI_OFF }; continue; }
 
     uint16_t sample = adc.readAvg(ch, AI_OVERSAMPLE);
     aiFiltered[ch] = aiFirst ? sample
@@ -367,35 +369,15 @@ static void serviceAnalogInputs() {
     r.raw    = (uint16_t)(aiFiltered[ch] + 0.5f);
     r.volts  = aiFiltered[ch] * ADC_VREF / ADC_FULL_SCALE;
     r.mA     = r.volts / AI_SHUNT_OHMS * 1000.0f;
+
+    // 4 mA -> count 0 -> min,  20 mA -> count 100 -> max  (straight line, kept in range)
+    float t = constrain((r.mA - 4.0f) / 16.0f, 0.0f, 1.0f);
+    r.count = t * 100.0f;
+    r.value = c.min + t * (c.max - c.min);
+
     r.status = AI_OK;
-
-    float span = c.engHi - c.engLo;
-    switch (c.mode) {
-      case AI_MODE_4_20MA:
-        r.value = c.engLo + (r.mA - 4.0f) / 16.0f * span;
-        if (r.mA < AI_OPEN_MA) r.status = AI_OPEN;
-        break;
-      case AI_MODE_0_20MA:
-        r.value = c.engLo + (r.mA / 20.0f) * span;
-        break;
-      case AI_MODE_VOLTAGE: {
-        float vin = r.volts * AI_VOLT_DIVIDER_GAIN;
-        r.mA    = 0;
-        r.value = c.engLo + vin / (ADC_VREF * AI_VOLT_DIVIDER_GAIN) * span;
-        break;
-      }
-      case AI_MODE_RAW:
-      default:
-        r.value = r.raw;
-        break;
-    }
-    if (sample >= AI_SAT_RAW) r.status = AI_OVER;
-
-    // clamp scaled value to configured range (raw mode excluded)
-    if (c.mode != AI_MODE_RAW) {
-      float lo = min(c.engLo, c.engHi), hi = max(c.engLo, c.engHi);
-      r.value = constrain(r.value, lo, hi);
-    }
+    if (r.mA < AI_OPEN_MA)     r.status = AI_OPEN;   // no sensor / wire break
+    if (sample >= AI_SAT_RAW)  r.status = AI_OVER;   // above ~20 mA
   }
   aiFirst = false;
 }
@@ -409,12 +391,11 @@ static void printTable(const IoSnapshot& io) {   // a copy, printed without hold
   if (io.rtcOk) Serial.printf(" | %s", io.timestamp);
   Serial.println(F(" ==="));
 
-  Serial.println(F("CH   RAW    VOLT     mA      VALUE  UNIT  STATUS"));
+  Serial.println(F("CH   RAW    VOLT     mA    COUNT      VALUE  STATUS"));
   for (uint8_t i = 0; i < 8; i++) {
     const AiReading& r = io.ai[i];
-    Serial.printf("%-4s %4u  %6.3f  %6.2f  %9.2f  %-4s  %s\n",
-                  AI_CFG[i].name, r.raw, r.volts, r.mA, r.value, AI_CFG[i].unit,
-                  aiStatusStr(r.status));
+    Serial.printf("AI%u  %4u  %6.3f  %6.2f  %6.2f  %9.2f  %s\n",
+                  i + 1, r.raw, r.volts, r.mA, r.count, r.value, aiStatusStr(r.status));
   }
 
   Serial.print(F("DI   : "));
@@ -452,8 +433,9 @@ static void jadd(char* buf, size_t len, size_t& o, const char* fmt, ...) {
 //   means: no sensor / OFF. Modbus: all configured addresses (value / null /
 //   "COM-ERROR"), key left out when none configured. Example with AI1, AI3, AI6
 //   and DO1 active and no Modbus configured:
-//   {...,"sigQ":"","AI1":5.78,"AI3":12.50,"AI6":18.90,"DO1":1}
-// AIn = loop current in mA. DIn / DOn = 0 or 1. timestamp = Unix seconds, UTC,
+//   {...,"sigQ":"","AI1":11.13,"AI3":53.13,"AI6":93.13,"DO1":1}
+// AIn = count 0..100 (4..20 mA; min/max on the Analog tab only change the web
+// page value). DIn / DOn = 0 or 1. timestamp = Unix seconds, UTC,
 // from the RTC (0 = time not set yet). imei / simnumber are read from the modem
 // in GSM mode, "" otherwise. sigQ is a placeholder. modbus = the addresses set
 // on the web page's Modbus tab, keyed by address, null when not read.
@@ -484,7 +466,7 @@ size_t buildTelemetryJson(char* buf, size_t len, uint32_t seq) {
   for (uint8_t i = 0; i < 8; i++) {
     bool noSensor = io.ai[i].status == AI_OPEN || io.ai[i].status == AI_OFF;
     if (PAYLOAD_SKIP_OPEN_AI && noSensor) continue;
-    jadd(buf, len, o, ",\"AI%u\":%.2f", i + 1, io.ai[i].mA);
+    jadd(buf, len, o, ",\"AI%u\":%.2f", i + 1, io.ai[i].count);   // 0..100 = 4..20 mA
   }
   for (uint8_t i = 0; i < 8; i++) {
     if (PAYLOAD_SKIP_OFF_DI && !io.di[i]) continue;
@@ -498,18 +480,18 @@ size_t buildTelemetryJson(char* buf, size_t len, uint32_t seq) {
   return o;
 }
 
-// Scaled analog values for the web Status page only (NOT in the MQTT payload).
-// Scaling per channel is set in AI_CFG[] (config.h), e.g. 4 mA = 0, 20 mA = 100 %:
-//   [{"name":"AI1","value":50.00,"unit":"%","lo":0,"hi":100,"status":"OK"},...]
+// Analog channels for the web pages (Status + Analog tab), all 8 channels:
+//   [{"en":1,"mA":12.00,"count":50.00,"value":10.00,"min":-50,"max":70,"status":"OK"},...]
+// count = 0..100 (what MQTT sends), value = sensor reading between min and max.
 size_t buildAiScaledJson(char* buf, size_t len) {
   const IoSnapshot io = ioCopy();
   size_t o = 0;
   jadd(buf, len, o, "[");
   for (uint8_t i = 0; i < 8; i++) {
-    const AiChannelCfg& c = AI_CFG[i];
+    const AiUserCfg c = aiCfgGet(i);
     const AiReading& r = io.ai[i];
-    jadd(buf, len, o, "%s{\"name\":\"%s\",\"value\":%.2f,\"unit\":\"%s\",\"lo\":%g,\"hi\":%g,\"status\":\"%s\"}",
-         i ? "," : "", c.name, r.value, c.unit, c.engLo, c.engHi, aiStatusStr(r.status));
+    jadd(buf, len, o, "%s{\"en\":%u,\"mA\":%.2f,\"count\":%.2f,\"value\":%.2f,\"min\":%g,\"max\":%g,\"status\":\"%s\"}",
+         i ? "," : "", c.en ? 1 : 0, r.mA, r.count, r.value, (double)c.min, (double)c.max, aiStatusStr(r.status));
   }
   jadd(buf, len, o, "]");
   return o;
@@ -565,6 +547,7 @@ static void printHelp() {
     "  mb                    Modbus settings, readings and errors\n"
     "  mbread <id> <reg> <n> read n registers, e.g. mbread 1 40100 4 (shows all formats)\n"
     "  settings              show stored settings (passwords hidden)\n"
+    "  ai                    analog channel settings (enable, min, max - set on the Analog tab)\n"
     "  factory               erase stored settings -> secrets.h defaults, restart"));
 }
 
@@ -619,9 +602,11 @@ static void handleCommand(char* line) {
   else if (!strcmp(line, "gsmprobe")) uplinkGsmProbe();
   else if (!strcmp(line, "mb")) modbusPrint();
   else if (!strcmp(line, "settings")) { settingsPrint(); Serial.printf("access point: %s\n", webconfigSsid()); }
+  else if (!strcmp(line, "ai")) aiCfgPrint();
   else if (!strcmp(line, "factory")) {
     settingsFactoryReset();
     modbusConfigReset();                           // Modbus tab back to config.h defaults
+    aiCfgReset();                                  // Analog tab back to config.h defaults
     Serial.println(F("settings reset to secrets.h defaults - restarting"));
     Serial.flush(); delay(200); ESP.restart();
   }
@@ -769,6 +754,7 @@ void setup() {
   digitalWrite(PIN_LED2, LOW);
 
   settingsLoad();                          // site settings from flash (or secrets.h defaults)
+  aiCfgLoad();                             // Analog tab: enable / min / max per channel
 
   Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL, I2C_FREQ_HZ);
   i2cScan();

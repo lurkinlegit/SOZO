@@ -105,6 +105,7 @@ SOZO/
 ├── data/                     web pages, uploaded to LittleFS ("Upload Filesystem Image")
 │   ├── index.html            Status page
 │   ├── settings.html         Settings page (link, WiFi, APN, MQTT, site, passwords)
+│   ├── analog.html           Analog tab (per input: enable, min, max, live count)
 │   ├── modbus.html           Modbus tab (RS485 line + register groups, test read)
 │   ├── login.html            login page
 │   ├── app.js                all page logic (JSON API calls)
@@ -116,6 +117,7 @@ SOZO/
 │   ├── tca6408.h             I/O expander driver interface
 │   ├── mode_select.h         BOOT button + LED link-mode selection
 │   ├── settings.h            settings stored in flash (NVS)
+│   ├── ai_cfg.h              analog input settings (enable, min, max) in flash
 │   ├── webconfig.h           access point + web server
 │   ├── modbus_rtu.h          configurable Modbus RTU master
 │   ├── do_cmd.h              relay commands from the cloud (frames, ret codes)
@@ -128,6 +130,7 @@ SOZO/
     ├── tca6408.cpp           I/O expander driver
     ├── mode_select.cpp       mode button, LED patterns
     ├── settings.cpp          load / save / factory reset of settings
+    ├── ai_cfg.cpp            analog input settings: load / save / check
     ├── webconfig.cpp         access point, captive portal, esp_http_server, JSON API, login sessions
     ├── modbus_rtu.cpp        Modbus engine (groups, data types, word orders, test read)
     ├── do_cmd.cpp            cloud relay commands: check frame, queue, switch, read back, ACK
@@ -261,16 +264,16 @@ WiFi network while it is powered.
                               ▼  http://192.168.4.1   (opens by itself on most phones)
                          Login (user admin + admin password)
                               ▼
-        ┌───────────────────────┬────────────────────────────────┬─────────────────────────────────┐
-        │ STATUS                │ SETTINGS                       │ MODBUS                          │
-        │ link, IP, MQTT, time  │ link mode ETH / WiFi / GSM     │ RS485 line: baud, data bits,    │
-        │ AI1-8: mA + bar +     │ WiFi network (scan dropdown)   │   parity, stop bits, poll, tmo  │
-        │   scaled value        │ APN, SIM PIN                   │ register groups: slave ID, type,│
-        │ DI / relays           │ MQTT URI, user, password       │   data type, word order, mf,    │
-        │ Modbus values         │ location, name                 │   PLC / raw, address list       │
-        │ refresh every 3 s     │ AP password, admin password    │ Test read (nothing saved)       │
-        │                       │ Save ──► restart               │ Save ──► used at once           │
-        └───────────────────────┴────────────────────────────────┴─────────────────────────────────┘
+        ┌─────────────────────┬──────────────────────────────┬──────────────────────┬───────────────────────────────┐
+        │ STATUS              │ SETTINGS                     │ ANALOG               │ MODBUS                        │
+        │ link, IP, MQTT, time│ link mode ETH / WiFi / GSM   │ per input AI1-AI8:   │ RS485 line: baud, data bits,  │
+        │ AI1-8: mA + bar +   │ WiFi network (scan dropdown) │  enable switch,      │   parity, stop bits, poll, tmo│
+        │   count 0-100       │ APN, SIM PIN                 │  min (at 4 mA),      │ register groups: slave ID,    │
+        │ DI / relays         │ MQTT URI, user, password     │  max (at 20 mA),     │   type, data type, word order,│
+        │ Modbus values       │ location, name               │  live count          │   mf, PLC / raw, addresses    │
+        │ refresh every 3 s   │ AP password, admin password  │ Save ─► used at once │ Test read (nothing saved)     │
+        │                     │ Save ──► restart             │                      │ Save ──► used at once         │
+        └─────────────────────┴──────────────────────────────┴──────────────────────┴───────────────────────────────┘
 ```
 
 * The web server is ESP-IDF **`esp_http_server`** (6 sockets, LRU purge) — pages load in well under a second.
@@ -290,6 +293,7 @@ WiFi network while it is powered.
 | GET | `/api/wifi` | Scan nearby WiFi networks (~2 s, on demand) |
 | GET / POST | `/api/modbus` | Read / save Modbus line + groups (used at once, no restart) |
 | POST | `/api/modbus/test` | Read the posted groups once (stops after 15 s or 32 addresses), nothing saved |
+| GET / POST | `/api/ai` | Read / save the analog inputs: `en1`…`en8`, `min1`…`min8`, `max1`…`max8` (used at once, no restart) |
 
 All APIs except login need a valid session. Unknown pages redirect to the home page (captive portal).
 
@@ -306,11 +310,29 @@ All APIs except login need a valid session. Unknown pages redirect to the home p
  4 mA = 0.66 V = 819 counts      20 mA = 3.30 V = 4095 counts      1 count ≈ 4.9 µA
 ```
 
-* **MQTT always sends mA** (2 decimals). The sensor type is unknown to the firmware; the back-end converts mA to
-  engineering units.
-* **Web page** also shows a **scaled value** per channel, from `AI_CFG[]` in `config.h` (name, mode, range, unit),
-  e.g. 4 mA = 0 %, 20 mA = 100 %. Modes: `4_20MA`, `0_20MA`, `VOLTAGE`, `RAW`, `DISABLED`.
-* `OPEN` = below `AI_OPEN_MA` (3.6 mA; set 2.0 for sensors that go down to 3 mA). `OVER` = ADC saturated (> ~20 mA).
+**Per input, set on the web page "Analog" tab** (saved in flash, used at once, no restart):
+
+| Setting | Meaning |
+| --- | --- |
+| Enabled | On / off. A switched-off input is not read, not shown and not sent |
+| Min | Sensor value at **4 mA**, from the sensor's datasheet |
+| Max | Sensor value at **20 mA** |
+
+```text
+ count = (mA − 4) / 16 × 100            0 at 4 mA … 100 at 20 mA       ─► sent to MQTT as "AIn"
+ value = min + count / 100 × (max − min)  sensor reading in its own unit ─► web page only
+
+ Example, sensor −50 … 70:   4 mA → count 0   = −50
+                            12 mA → count 50  =  10
+                            20 mA → count 100 =  70
+```
+
+* **MQTT sends the count** (0–100, 2 decimals, kept within 0–100). Min and max only change the value shown on the web
+  page; the back-end can work out the sensor value from the count with the same min and max.
+* `OPEN` (wire break) = below `AI_OPEN_MA` (3.6 mA) — not sent. `OVER` = ADC saturated at about 20 mA (the 165 Ω shunt
+  reaches full scale exactly at 20 mA, so a sensor at 20.0 mA may show "over range"; the count is still 100).
+* Defaults before anything is saved, and after `factory`: all inputs on, min 0, max 100 (`AI_DEFAULT_*` in `config.h`).
+* Serial `ai` lists the settings; `table` shows mA, count and value per input.
 
 ### Digital inputs (every 5 ms or on interrupt)
 
@@ -463,12 +485,12 @@ that are OFF are left out. Every Modbus address configured on the web page is al
  "timestamp":1797490675,"ip":"10.109.5.144","mac":"98:c3:77:a1:67:8c",
  "imei":"867730089888444","simnumber":"8991900992665549342F","sigQ":"",
  "modbus":[{"id":1,"40001":null,"40100":230.12,"40102":"COM-ERROR"}],
- "AI1":5.78,"AI3":12.50,"AI6":18.90,"DI4":1,"DO1":1}
+ "AI1":11.13,"AI3":53.13,"AI6":93.13,"DI4":1,"DO1":1}
 ```
 
 | Group | Sent | Left out | Missing key means |
 | --- | --- | --- | --- |
-| `AI1`…`AI8` | Sensor connected (≥ `AI_OPEN_MA`, 3.6 mA) | No sensor / wire break, or disabled in `AI_CFG` | No sensor |
+| `AI1`…`AI8` | Input enabled on the Analog tab and a sensor connected (≥ 3.6 mA) | Input switched off, or no sensor / wire break | No sensor / not used |
 | `DI1`…`DI8` | Input ON (`1`) | Input OFF | OFF (0) |
 | `DO1`…`DO8` | Relay ON (`1`) | Relay OFF | OFF (0) |
 | `modbus` | Whenever Modbus is configured on the web page (every configured address) | No Modbus configured | No Modbus configured |
@@ -498,7 +520,7 @@ Do not rename or reorder keys without agreeing it with the back-end first. Maxim
 | `imei`, `simnumber` | string | Modem IMEI and SIM ICCID in GSM mode, `""` otherwise |
 | `sigQ` | string | Placeholder, always `""` for now |
 | `modbus` | array | One object per slave ID: `id`, then one key per address **exactly as typed** on the Modbus tab; value, `null` or `"COM-ERROR"` |
-| `AI1`…`AI8` | number | Loop current in **mA**, 2 decimals (only channels with a sensor) |
+| `AI1`…`AI8` | number | **Count 0–100** (0 = 4 mA, 100 = 20 mA), 2 decimals (only enabled inputs with a sensor) |
 | `DI1`…`DI8` | 1 | Present only when the input is ON |
 | `DO1`…`DO8` | 1 | Present only when the relay is energised |
 
@@ -570,10 +592,11 @@ Type in the serial monitor and press Enter.
 | `mqtt` | Link, IP, signal, modem step and speed, MQTT state, sent / failed, telemetry and command topics |
 | `at <AT command>` | Send an AT command to the N706 and print the reply (GSM mode), e.g. `at AT+CSQ` |
 | `gsmprobe` | Send AT at every speed on both pin orders and print what comes back (GSM mode) |
+| `ai` | Analog input settings: enabled, min, max (set on the Analog tab) |
 | `mb` | Modbus settings, readings, OK / error count |
 | `mbread <id> <reg> <n>` | Read n registers and show them in every format, e.g. `mbread 1 40100 4` |
 | `settings` | Stored settings (passwords hidden) and the access point name |
-| `factory` | Erase stored settings and Modbus config, back to defaults, restart |
+| `factory` | Erase stored settings, Modbus and analog-input config, back to defaults, restart |
 
 ---
 

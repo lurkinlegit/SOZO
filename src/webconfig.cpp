@@ -8,6 +8,7 @@
 #include "settings.h"
 #include "uplink.h"
 #include "modbus_rtu.h"
+#include "ai_cfg.h"
 
 // =============================================================================
 //  Web files (index.html, settings.html, login.html, modbus.html, style.css,
@@ -23,6 +24,8 @@
 //    GET  /api/modbus     Modbus line + register groups     (login)
 //    POST /api/modbus     save + use at once (no restart)   (login)
 //    POST /api/modbus/test  read the posted groups once, nothing saved (login)
+//    GET  /api/ai         analog channels: enable, min, max  (login)
+//    POST /api/ai         save, used at once (no restart)    (login)
 //
 //  Server: ESP-IDF esp_http_server (part of the ESP32 core, nothing to install).
 //  It runs in its own FreeRTOS task and serves several connections; idle ones
@@ -202,7 +205,7 @@ static esp_err_t apiStatus(httpd_req_t* r) {
   static char buf[TELEMETRY_MAX];
   static char ai[1024];
   buildTelemetryJson(buf, sizeof(buf), 0);
-  buildAiScaledJson(ai, sizeof(ai));               // scaled values (config.h), page only
+  buildAiScaledJson(ai, sizeof(ai));               // per channel: mA, count, value, status
   String j = "{\"link\":\"";
   j += uplinkLinkTag();
   j += "\",\"mqtt\":";
@@ -383,6 +386,54 @@ static esp_err_t apiModbusTest(httpd_req_t* r) {
   return sendJson(r, 200, String("{\"ok\":true,\"stopped\":") + (stopped ? "true" : "false") + ",\"results\":" + res + "}");
 }
 
+// ---- Analog tab ----------------------------------------------------------------
+// Form fields per channel n = 1..8: en<n> (0/1), min<n>, max<n> (sensor value at
+// 4 mA / 20 mA). Saved in flash and used from the next reading on.
+static bool parseNum(String v, float& out) {
+  v.trim();
+  if (!v.length()) return false;
+  char* end = nullptr;
+  out = strtof(v.c_str(), &end);
+  return end && *end == 0;
+}
+
+static esp_err_t apiAiGet(httpd_req_t* r) {
+  if (!loggedIn(r)) return sendError(r, 401, "Login required");
+  return sendJson(r, 200, aiCfgJson());
+}
+
+static esp_err_t apiAiPost(httpd_req_t* r) {
+  if (!loggedIn(r)) return sendError(r, 401, "Login required");
+  Form f;
+  if (!f.read(r)) return ESP_OK;
+  AiUserCfg c[8];
+  static char msg[64];
+  for (uint8_t i = 0; i < 8; i++) {
+    String n = String(i + 1);
+    c[i] = aiCfgGet(i);                            // a field that is not sent keeps its value
+    if (f.has(("en" + n).c_str())) c[i].en = f.arg("en" + n).toInt() != 0;
+    float v;
+    if (f.has(("min" + n).c_str())) {
+      if (!parseNum(f.arg("min" + n), v)) {
+        if (!c[i].en) continue;
+        snprintf(msg, sizeof(msg), "AI%u: min must be a number", i + 1); return sendError(r, 400, msg);
+      }
+      c[i].min = v;
+    }
+    if (f.has(("max" + n).c_str())) {
+      if (!parseNum(f.arg("max" + n), v)) {
+        if (!c[i].en) continue;
+        snprintf(msg, sizeof(msg), "AI%u: max must be a number", i + 1); return sendError(r, 400, msg);
+      }
+      c[i].max = v;
+    }
+  }
+  const char* err = aiCfgSave(c);
+  if (err) return sendError(r, 400, err);
+  Serial.println(F("[WEB] analog settings saved"));
+  return sendJson(r, 200, "{\"ok\":true}");
+}
+
 // Copy a form field into a settings buffer. Empty password fields keep the old value.
 static void take(const Form& f, const char* name, char* dst, size_t n, bool isSecret) {
   if (!f.has(name)) return;
@@ -504,6 +555,8 @@ void webconfigBegin(LinkMode mode) {
   route("/api/modbus",      HTTP_GET,  apiModbusGet);
   route("/api/modbus",      HTTP_POST, apiModbusPost);
   route("/api/modbus/test", HTTP_POST, apiModbusTest);
+  route("/api/ai",          HTTP_GET,  apiAiGet);
+  route("/api/ai",          HTTP_POST, apiAiPost);
   route("/*",               HTTP_GET,  handlePage);
   httpd_register_err_handler(server, HTTPD_404_NOT_FOUND, notFound);
 
