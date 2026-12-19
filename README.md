@@ -105,7 +105,7 @@ SOZO/
 ├── data/                     web pages, uploaded to LittleFS ("Upload Filesystem Image")
 │   ├── index.html            Status page
 │   ├── settings.html         Settings page (link, WiFi, APN, MQTT, site, passwords)
-│   ├── analog.html           Analog tab (per input: enable, min, max, live count)
+│   ├── analog.html           Analog tab (per input: enable, min, max, live value and %)
 │   ├── modbus.html           Modbus tab (RS485 line + register groups, test read)
 │   ├── login.html            login page
 │   ├── app.js                all page logic (JSON API calls)
@@ -268,9 +268,9 @@ WiFi network while it is powered.
         │ STATUS              │ SETTINGS                     │ ANALOG               │ MODBUS                        │
         │ link, IP, MQTT, time│ link mode ETH / WiFi / GSM   │ per input AI1-AI8:   │ RS485 line: baud, data bits,  │
         │ AI1-8: mA + bar +   │ WiFi network (scan dropdown) │  enable switch,      │   parity, stop bits, poll, tmo│
-        │   count 0-100       │ APN, SIM PIN                 │  min (at 4 mA),      │ register groups: slave ID,    │
+        │   value (min..max)  │ APN, SIM PIN                 │  min (at 4 mA),      │ register groups: slave ID,    │
         │ DI / relays         │ MQTT URI, user, password     │  max (at 20 mA),     │   type, data type, word order,│
-        │ Modbus values       │ location, name               │  live count          │   mf, PLC / raw, addresses    │
+        │ Modbus values       │ location, name               │  live value + %      │   mf, PLC / raw, addresses    │
         │ refresh every 3 s   │ AP password, admin password  │ Save ─► used at once │ Test read (nothing saved)     │
         │                     │ Save ──► restart             │                      │ Save ──► used at once         │
         └─────────────────────┴──────────────────────────────┴──────────────────────┴───────────────────────────────┘
@@ -319,18 +319,18 @@ All APIs except login need a valid session. Unknown pages redirect to the home p
 | Max | Sensor value at **20 mA** |
 
 ```text
- count = (mA − 4) / 16 × 100            0 at 4 mA … 100 at 20 mA       ─► sent to MQTT as "AIn"
- value = min + count / 100 × (max − min)  sensor reading in its own unit ─► web page only
+ count = (mA − 4) / 16 × 100            0 at 4 mA … 100 at 20 mA       ─► Analog tab only (as %)
+ value = min + count / 100 × (max − min)  sensor reading in its own unit ─► sent to MQTT as "AIn"
 
  Example, sensor −50 … 70:   4 mA → count 0   = −50
                             12 mA → count 50  =  10
                             20 mA → count 100 =  70
 ```
 
-* **MQTT sends the count** (0–100, 2 decimals, kept within 0–100). Min and max only change the value shown on the web
-  page; the back-end can work out the sensor value from the count with the same min and max.
+* **MQTT sends the value** (sensor reading in its own unit, 2 decimals, kept within min … max). The Status page shows
+  the same value; the Analog tab shows it large with the % of the 4–20 mA range and the current underneath.
 * `OPEN` (wire break) = below `AI_OPEN_MA` (3.6 mA) — not sent. `OVER` = ADC saturated at about 20 mA (the 165 Ω shunt
-  reaches full scale exactly at 20 mA, so a sensor at 20.0 mA may show "over range"; the count is still 100).
+  reaches full scale exactly at 20 mA, so a sensor at 20.0 mA may show "over range"; the value is still max).
 * Defaults before anything is saved, and after `factory`: all inputs on, min 0, max 100 (`AI_DEFAULT_*` in `config.h`).
 * Serial `ai` lists the settings; `table` shows mA, count and value per input.
 
@@ -343,8 +343,15 @@ All APIs except login need a valid session. Unknown pages redirect to the home p
 
 ### Relay outputs
 
-* All relays are forced **OFF** at boot and after every reset (output register written before the pins become
-  outputs).
+* **Relays keep their state over a power cut** (`DO_RESTORE_AT_BOOT 1` in `config.h`). Every change — cloud
+  command, serial `do` / `doall` — is saved in flash (NVS namespace `dostate`, one byte, written only when the
+  relays actually changed). At boot the expander's output register is loaded with the saved state *before* the pins
+  become outputs, so relays come back ON without a glitch. They are OFF only during the ~1–2 s the ESP32 needs to
+  boot (the expander powers up with its pins as inputs).
+* Boot log shows `[DO] … relays restored ON: DO1 DO5` or `relays all OFF`; the first telemetry message carries
+  the restored `DOn` keys.
+* `DO_RESTORE_AT_BOOT 0` = old behaviour: all relays OFF after every power-up / reset. `factory` clears the saved
+  state, so the board restarts with all relays OFF.
 * In normal use the relays are switched **only from the cloud** (section 9b). Digital inputs are read and reported
   but no longer drive the relays (the Stage 3 DI → DO test mirror was removed).
 * Serial, for bench tests: `do 3 1`, `do 3 0`, `doall 0`, or a full cloud command with `cmd …`.
@@ -368,7 +375,7 @@ All APIs except login need a valid session. Unknown pages redirect to the home p
 **Command** (cloud → board, QoS 1, not retained):
 
 ```json
-{"cmd":"01 06 00 10 00 01 49 CF","ts":1797400000,"mid":1}
+{"cmd":"01 05 00 10 FF 00 8D FF","ts":1797400000,"mid":1}
 ```
 
 | Field | Meaning |
@@ -377,41 +384,46 @@ All APIs except login need a valid session. Unknown pages redirect to the home p
 | `ts` | Unix time (UTC) when the cloud created it. Older than `CMD_MAX_AGE_S` (300 s) → rejected (needs RTC time) |
 | `mid` | Message ID, copied into the ACK. A repeated `mid` is not run again; the first ACK is sent again |
 
-**Agreed frame — function 06 (Write Single Register)**: register `00 10` … `00 17` = DO1 … DO8
-(`CMD_DO_REG_BASE` = 0x0010), value `00 01` = ON, `00 00` = OFF.
+**Agreed frame — function 05 (Write Single Coil)**: coil `00 10` … `00 17` = DO1 … DO8
+(`CMD_DO_COIL_BASE` = 0x0010), value `FF 00` = ON, `00 00` = OFF.
 
 ```text
- 01    06    00 10    00 01    49 CF
- ID    func  register value    CRC (low byte first)
+ 01    05    00 10    FF 00    8D FF
+ ID    func  coil     value    CRC (low byte first)
  board write  DO1      ON
 ```
 
 | Relay | ON | OFF |
 | --- | --- | --- |
-| DO1 | `01 06 00 10 00 01 49 CF` | `01 06 00 10 00 00 88 0F` |
-| DO2 | `01 06 00 11 00 01 18 0F` | `01 06 00 11 00 00 D9 CF` |
-| DO3 | `01 06 00 12 00 01 E8 0F` | `01 06 00 12 00 00 29 CF` |
-| DO4 | `01 06 00 13 00 01 B9 CF` | `01 06 00 13 00 00 78 0F` |
-| DO5 | `01 06 00 14 00 01 08 0E` | `01 06 00 14 00 00 C9 CE` |
-| DO6 | `01 06 00 15 00 01 59 CE` | `01 06 00 15 00 00 98 0E` |
-| DO7 | `01 06 00 16 00 01 A9 CE` | `01 06 00 16 00 00 68 0E` |
-| DO8 | `01 06 00 17 00 01 F8 0E` | `01 06 00 17 00 00 39 CE` |
+| DO1 | `01 05 00 10 FF 00 8D FF` | `01 05 00 10 00 00 CC 0F` |
+| DO2 | `01 05 00 11 FF 00 DC 3F` | `01 05 00 11 00 00 9D CF` |
+| DO3 | `01 05 00 12 FF 00 2C 3F` | `01 05 00 12 00 00 6D CF` |
+| DO4 | `01 05 00 13 FF 00 7D FF` | `01 05 00 13 00 00 3C 0F` |
+| DO5 | `01 05 00 14 FF 00 CC 3E` | `01 05 00 14 00 00 8D CE` |
+| DO6 | `01 05 00 15 FF 00 9D FE` | `01 05 00 15 00 00 DC 0E` |
+| DO7 | `01 05 00 16 FF 00 6D FE` | `01 05 00 16 00 00 2C 0E` |
+| DO8 | `01 05 00 17 FF 00 3C 3E` | `01 05 00 17 00 00 7D CE` |
 
-**Also accepted** — standard coil functions (address `00 00` … `00 07` = DO1 … DO8):
+**Other coil functions** (same coils `00 10` … `00 17`):
 
 | Function | Frame | Example |
 | --- | --- | --- |
-| 05 Write Single Coil | `ID 05 00 aa FF 00` ON / `ID 05 00 aa 00 00` OFF + CRC | DO3 ON `01 05 00 02 FF 00 2D FA` |
-| 0F Write Multiple Coils | `ID 0F 00 aa 00 qq 01 bb` + CRC (bit 0 of `bb` = address `aa`) | all ON `01 0F 00 00 00 08 01 FF BE D5` |
-| 01 Read Coils | `ID 01 00 aa 00 qq` + CRC | read all `01 01 00 00 00 08 3D CC` |
+| 0F Write Multiple Coils | `ID 0F 00 aa 00 qq 01 bb` + CRC (bit 0 of `bb` = coil `aa`) | all ON `01 0F 00 10 00 08 01 FF 7F 16` |
+| 01 Read Coils | `ID 01 00 aa 00 qq` + CRC | read all `01 01 00 10 00 08 3C 09` |
 
-All OFF with 0F: `01 0F 00 00 00 08 01 00 FE 95`. Serial `crc <hex>` appends the CRC to any frame.
+All OFF with 0F: `01 0F 00 10 00 08 01 00 3F 56`. Serial `crc <hex>` appends the CRC to any frame.
+
+**Older format, still accepted** — function 06 (Write Single Register), register `00 10` … `00 17`
+(`CMD_DO_REG_BASE`), value `00 01` = ON, `00 00` = OFF, e.g. DO1 ON `01 06 00 10 00 01 49 CF`.
 
 **ACK** (board → cloud):
 
 ```json
-{"mid":1,"ret":0,"resp":"01 06 00 10 00 01 49 CF","DO":[1,0,0,0,0,0,0,0]}
+{"mid":1,"ret":0}
 ```
+
+Only `mid` and `ret` are sent. The Modbus reply frame and the relay states are printed on the serial
+monitor (`[CMD]   reply …  DO1-8 […]`); the relay states reach the cloud in the normal telemetry (`DOn` keys).
 
 | `ret` | Meaning on this board |
 | --- | --- |
@@ -419,8 +431,8 @@ All OFF with 0F: `01 0F 00 00 00 08 01 00 FE 95`. Serial `crc <hex>` appends the
 | 1 | Payload error — not JSON, `cmd` missing or not hex |
 | 2 | Invalid Modbus CRC |
 | 3 | RS485 Timeout — not used (this path does not use RS485) |
-| 4 | Modbus exception — wrong slave ID, unsupported function, address not 0–7 or bad value (`resp` = exception frame) |
-| 5 | Hardware error — DO expander did not answer or the read-back differs (`resp` = exception 04) |
+| 4 | Modbus exception — wrong slave ID, unsupported function, coil / register not 0x10–0x17 or bad value |
+| 5 | Hardware error — DO expander did not answer or the read-back differs |
 | 6 | Queue full — more than `CMD_QUEUE_LEN` (4) commands waiting |
 | 7 | Too old — `ts` older than `CMD_MAX_AGE_S` |
 
@@ -520,7 +532,7 @@ Do not rename or reorder keys without agreeing it with the back-end first. Maxim
 | `imei`, `simnumber` | string | Modem IMEI and SIM ICCID in GSM mode, `""` otherwise |
 | `sigQ` | string | Placeholder, always `""` for now |
 | `modbus` | array | One object per slave ID: `id`, then one key per address **exactly as typed** on the Modbus tab; value, `null` or `"COM-ERROR"` |
-| `AI1`…`AI8` | number | **Count 0–100** (0 = 4 mA, 100 = 20 mA), 2 decimals (only enabled inputs with a sensor) |
+| `AI1`…`AI8` | number | **Sensor value** between the input's min (4 mA) and max (20 mA) set on the Analog tab, 2 decimals (only enabled inputs with a sensor) |
 | `DI1`…`DI8` | 1 | Present only when the input is ON |
 | `DO1`…`DO8` | 1 | Present only when the relay is energised |
 
@@ -582,9 +594,9 @@ Type in the serial monitor and press Enter.
 | `table` / `json` | Serial report format |
 | `rate <ms>` | Serial report period (100–60000); `rate 60000` keeps the log readable while debugging |
 | `do <1-8> <0\|1>` / `doall <0\|1>` | Switch a relay / all relays |
-| `cmd <frame>` | Run a cloud relay command locally, e.g. `cmd 01 05 00 02 FF 00 2D FA` (ACK printed and published) |
-| `cmd {json}` | Same with the full MQTT message, e.g. `cmd {"cmd":"01 05 00 02 FF 00 2D FA","mid":7}` |
-| `crc <hex>` | Append the Modbus CRC to a frame, e.g. `crc 01 05 00 02 FF 00` |
+| `cmd <frame>` | Run a cloud relay command locally, e.g. `cmd 01 05 00 12 FF 00 2C 3F` (ACK printed and published) |
+| `cmd {json}` | Same with the full MQTT message, e.g. `cmd {"cmd":"01 05 00 12 FF 00 2C 3F","mid":7}` |
+| `crc <hex>` | Append the Modbus CRC to a frame, e.g. `crc 01 05 00 12 FF 00` |
 | `reset` | Clear DI pulse counters |
 | `scan` | I2C bus scan (expect 0x20, 0x21, 0x68) |
 | `time` / `settime YYYY-MM-DD HH:MM:SS` | Read / set the RTC (UTC) |
@@ -596,7 +608,7 @@ Type in the serial monitor and press Enter.
 | `mb` | Modbus settings, readings, OK / error count |
 | `mbread <id> <reg> <n>` | Read n registers and show them in every format, e.g. `mbread 1 40100 4` |
 | `settings` | Stored settings (passwords hidden) and the access point name |
-| `factory` | Erase stored settings, Modbus and analog-input config, back to defaults, restart |
+| `factory` | Erase stored settings, Modbus and analog-input config and the saved relay state, back to defaults, restart (relays OFF) |
 
 ---
 

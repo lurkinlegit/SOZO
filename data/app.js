@@ -25,7 +25,7 @@ const API   = '';
 
 const SAMPLE_STATUS = {
   link: 'wifi', mqtt: true, ap: 'Ficus-GW-a1678c', fw: '0.2.0-dev',
-  // per channel: count 0..100 (= 4..20 mA, sent to MQTT), value = sensor reading between min and max
+  // per channel: count 0..100 (= 4..20 mA), value = sensor reading between min and max (sent to MQTT)
   ai: [
     { en: 1, mA: 12.00, count: 50.00, value: 10.00, min: -50, max: 70, status: 'OK' },
     { en: 1, mA: 0.00,  count: 0,     value: 0,     min: 0,   max: 100, status: 'OPEN' },
@@ -101,7 +101,6 @@ async function api(path, opts = {}) {
 const kv  = (k, v) => `<div>${k}: <b>${v}</b></div>`;
 const esc = v => String(v).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const LINKS = { eth: 'Ethernet', wifi: 'WiFi', gsm: 'GSM' };
-const fmtScaled = v => Math.abs(v) >= 100 ? v.toFixed(0) : Math.abs(v) >= 10 ? v.toFixed(1) : v.toFixed(2);
 
 function logoutButton() {
   const lo = $('logout');
@@ -131,21 +130,21 @@ async function initStatus() {
       kv('Firmware', esc(d.fw)) +
       kv('Time (UTC)', p.timestamp ? new Date(p.timestamp * 1000).toISOString().replace('T', ' ').slice(0, 19) : 'not set');
 
-    // Each channel: mA, a bar and the count 0..100 (what MQTT sends; 4 mA = 0, 20 mA = 100).
-    // The sensor value (min..max from the Analog tab) is in the tooltip.
+    // Each channel: mA, a bar (0..100 % of 4..20 mA) and the sensor value between
+    // min and max from the Analog tab (what MQTT sends). The % is in the tooltip.
     let ai = '';
     for (let i = 1; i <= 8; i++) {
       // older firmware sends no "en" / "count" / "mA": fall back to the payload value
       const raw = (d.ai && d.ai[i - 1]) || {};
       const a = { en: raw.en === undefined ? 1 : raw.en, status: raw.status || 'OPEN',
                   mA: Number(raw.mA) || 0, count: Number(raw.count !== undefined ? raw.count : p['AI' + i]) || 0,
-                  value: Number(raw.value) || 0, min: raw.min, max: raw.max };
+                  value: Number(raw.value !== undefined ? raw.value : p['AI' + i]) || 0, min: raw.min, max: raw.max };
       let c = '', right;
       if (!a.en || a.status === 'OFF') { c = 'low'; right = '<span class="muted">off</span>'; }
       else if (a.status === 'OPEN') { c = 'low'; right = '<span class="tag bad">wire break</span>'; }
       else if (a.status === 'OVER') { c = 'high'; right = '<span class="tag bad">over range</span>'; }
-      else right = `<b>${a.count.toFixed(2)}</b>`;
-      const tip = a.en ? `title="sensor value ${fmtScaled(a.value)} (range ${a.min} to ${a.max})"` : '';
+      else right = `<b>${a.value.toFixed(2)}</b>`;
+      const tip = a.en ? `title="${a.count.toFixed(2)} % of 4-20 mA (range ${a.min} to ${a.max})"` : '';
       ai += `<div class="r" ${tip}><span>AI${i}: <b>${a.en ? a.mA.toFixed(2) + ' mA' : '-'}</b></span>` +
             `<div class="bar"><i class="${c}" style="width:${a.en ? a.count : 0}%"></i></div><span class="sv">${right}</span></div>`;
     }
@@ -211,7 +210,7 @@ async function initAnalog() {
   for (let i = 1; i <= 8; i++)
     f.elements['en' + i].onchange = ev => $('row' + i).classList.toggle('off', !ev.target.checked);
 
-  // live count (does not touch what is being typed)
+  // live value and % (does not touch what is being typed)
   const tick = async () => {
     let d;
     try { d = LOCAL ? SAMPLE_STATUS : await api('/api/status'); }
@@ -221,10 +220,10 @@ async function initAnalog() {
       if (!el) continue;
       if (!a || !a.en || a.status === 'OFF' || a.count === undefined) el.innerHTML = '<span class="muted">off</span>';
       else if (a.status === 'OPEN') el.innerHTML = '<span class="tag bad">wire break</span>';
-      else el.innerHTML = `<b>${a.count.toFixed(2)}</b><small>${fmtScaled(a.value)} · ${a.mA.toFixed(2)} mA` +
+      else el.innerHTML = `<b>${a.value.toFixed(2)}</b><small>${a.count.toFixed(2)} % · ${a.mA.toFixed(2)} mA` +
                           `${a.status === 'OVER' ? ' · over range' : ''}</small>`;
     }
-    $('upd').textContent = 'Count updated ' + new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    $('upd').textContent = 'Values updated ' + new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
   };
   tick();
   if (!LOCAL) setInterval(tick, 3000);

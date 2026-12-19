@@ -39,7 +39,7 @@
 // and stored in flash (ai_cfg.cpp). These are the values before anything was
 // saved, and after "factory":
 //   min = sensor value at 4 mA, max = sensor value at 20 mA
-//   count (MQTT) = 0 at 4 mA ... 100 at 20 mA
+//   value (MQTT) = min at 4 mA ... max at 20 mA;  count (web page) = 0 ... 100 %
 #define AI_DEFAULT_ENABLED   1
 #define AI_DEFAULT_MIN       0.0f
 #define AI_DEFAULT_MAX       100.0f
@@ -65,14 +65,21 @@ static const uint8_t DO_BIT[8] = { 4, 5, 6, 7, 0, 1, 2, 3 };
 // ---------------- Relay control from the cloud (do_cmd.cpp) ----------------
 // The cloud sends Modbus RTU frames on <prefix>/<group>/<deviceID>/cmd; this
 // board answers as Modbus slave CMD_SLAVE_ID for its own relays
-// (address 0..7 = DO1..DO8). Relays start OFF after every power-up / reset.
+// (DO1..DO8 at address 0x0010..0x0017). Relay state after a power cut: DO_RESTORE_AT_BOOT below.
 #define CMD_SLAVE_ID         1        // slave ID the cloud uses for this board
+// Functions 05 / 0F / 01 (coils): coil CMD_DO_COIL_BASE + 0..7 = DO1..DO8.
+// 05 value FF 00 = ON, 00 00 = OFF.  e.g. 01 05 00 10 FF 00 8D FF = DO1 ON (agreed frame)
+#define CMD_DO_COIL_BASE     0x0010
 // Function 06 (Write Single Register): register CMD_DO_REG_BASE + 0..7 = DO1..DO8,
-// value 1 = ON, 0 = OFF.  e.g. 01 06 00 10 00 01 49 CF = DO1 ON (agreed frame)
+// value 1 = ON, 0 = OFF.  e.g. 01 06 00 10 00 01 49 CF = DO1 ON (still accepted)
 #define CMD_DO_REG_BASE      0x0010
-// Functions 05 / 0F / 01 (coils) use addresses 0..7 = DO1..DO8
 #define CMD_MAX_AGE_S        300      // reject commands whose "ts" is older (ret 7); needs RTC time
 #define CMD_QUEUE_LEN        4        // commands waiting to run (more -> ret 6)
+
+// ---------------- Relay state after a power cut ----------------
+// 1 = every relay change is saved in flash (NVS "dostate") and the relays come
+//     back in that state after a power cut / reset.  0 = all relays OFF at boot.
+#define DO_RESTORE_AT_BOOT   1
 
 // ---------------- Modbus RTU master on RS485 ----------------
 // What to read is set on the web page (Modbus tab) and saved in flash. The

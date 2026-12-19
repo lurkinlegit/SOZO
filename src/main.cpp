@@ -48,6 +48,7 @@
 #include "webconfig.h"
 #include "do_cmd.h"
 #include "ai_cfg.h"
+#include <Preferences.h>
 #include <stdarg.h>
 #include <time.h>
 
@@ -60,8 +61,8 @@ struct AiReading {
   uint16_t raw;       // 0..4095 (averaged)
   float    volts;     // at ADC pin
   float    mA;        // loop current
-  float    count;     // 0..100 = 4..20 mA (sent to MQTT)
-  float    value;     // sensor value: min..max from the Analog tab (web page)
+  float    count;     // 0..100 = 4..20 mA (shown on the Analog tab)
+  float    value;     // sensor value: min..max from the Analog tab (sent to MQTT)
   AiStatus status;
 };
 
@@ -105,6 +106,7 @@ static uint8_t  diStable   = 0x00;  // debounced logical state, bit n = DI(n+1)
 static uint8_t  diLastRaw  = 0x00;
 static uint8_t  diStableCnt[8] = {0};
 static uint8_t  doShadow   = 0x00;  // expander output register image
+static uint8_t  doSaved    = 0x00;  // relay states last saved in flash, bit n = DO(n+1)
 
 static volatile bool jsonMode = false;
 static uint32_t printMs    = PRINT_MS_DEFAULT;
@@ -293,6 +295,39 @@ static bool readDoStates(uint8_t& states) {
   return true;
 }
 
+// ---- Relay state kept over a power cut (DO_RESTORE_AT_BOOT) ----
+// Flash namespace "dostate", key "do": bit n = DO(n+1). Written from loop()
+// only when the relays changed, so a cloud / serial command costs one write.
+#define DO_NVS_NS  "dostate"
+
+static uint8_t doStateLoad() {
+  Preferences p;
+  uint8_t v = 0;
+  if (p.begin(DO_NVS_NS, true)) { v = p.getUChar("do", 0); p.end(); }
+  return v;
+}
+
+static void serviceDoSave() {
+  if (!DO_RESTORE_AT_BOOT) return;
+  uint8_t now = 0;
+  {
+    IoLock l;
+    if (!io.doOk) return;
+    for (uint8_t i = 0; i < 8; i++) if (io.doState[i]) now |= (1 << i);
+  }
+  if (now == doSaved) return;                       // nothing changed
+  Preferences p;
+  if (p.begin(DO_NVS_NS, false)) {
+    if (p.putUChar("do", now) == 1) doSaved = now;  // retried next loop if it failed
+    p.end();
+  }
+}
+
+static void doStateClear() {
+  Preferences p;
+  if (p.begin(DO_NVS_NS, false)) { p.clear(); p.end(); }
+}
+
 // ----------------------------------------------------------------------------
 //  Digital inputs  (poll + INT, per-channel debounce, rising-edge counter)
 // ----------------------------------------------------------------------------
@@ -466,7 +501,7 @@ size_t buildTelemetryJson(char* buf, size_t len, uint32_t seq) {
   for (uint8_t i = 0; i < 8; i++) {
     bool noSensor = io.ai[i].status == AI_OPEN || io.ai[i].status == AI_OFF;
     if (PAYLOAD_SKIP_OPEN_AI && noSensor) continue;
-    jadd(buf, len, o, ",\"AI%u\":%.2f", i + 1, io.ai[i].count);   // 0..100 = 4..20 mA
+    jadd(buf, len, o, ",\"AI%u\":%.2f", i + 1, io.ai[i].value);   // sensor value, min..max
   }
   for (uint8_t i = 0; i < 8; i++) {
     if (PAYLOAD_SKIP_OFF_DI && !io.di[i]) continue;
@@ -482,7 +517,7 @@ size_t buildTelemetryJson(char* buf, size_t len, uint32_t seq) {
 
 // Analog channels for the web pages (Status + Analog tab), all 8 channels:
 //   [{"en":1,"mA":12.00,"count":50.00,"value":10.00,"min":-50,"max":70,"status":"OK"},...]
-// count = 0..100 (what MQTT sends), value = sensor reading between min and max.
+// count = 0..100 (4..20 mA), value = sensor reading between min and max (what MQTT sends).
 size_t buildAiScaledJson(char* buf, size_t len) {
   const IoSnapshot io = ioCopy();
   size_t o = 0;
@@ -531,9 +566,9 @@ static void printHelp() {
     "  rate <ms>             report period (100..60000)\n"
     "  do <1-8> <0|1>        switch a relay\n"
     "  doall <0|1>           switch all relays\n"
-    "  cmd <frame>           run a cloud relay command locally, e.g. cmd 01 05 00 02 FF 00 2D FA\n"
-    "  cmd {json}            same, with the full MQTT message, e.g. cmd {\"cmd\":\"01 05 00 02 FF 00 2D FA\",\"mid\":7}\n"
-    "  crc <hex>             append the Modbus CRC, e.g. crc 01 05 00 02 FF 00\n"
+    "  cmd <frame>           run a cloud relay command locally, e.g. cmd 01 05 00 12 FF 00 2C 3F\n"
+    "  cmd {json}            same, with the full MQTT message, e.g. cmd {\"cmd\":\"01 05 00 12 FF 00 2C 3F\",\"mid\":7}\n"
+    "  crc <hex>             append the Modbus CRC, e.g. crc 01 05 00 12 FF 00\n"
     "  reset                 clear DI pulse counters\n"
     "  scan                  I2C bus scan\n"
     "  time                  read RTC\n"
@@ -578,7 +613,7 @@ static void handleCommand(char* line) {
   else if (!strncmp(line, "crc ", 4)) {
     uint8_t f[32];
     size_t n = hexToBytes(line + 4, f, sizeof(f) - 2);
-    if (n < 2) Serial.println(F("ERR give hex bytes, e.g. crc 01 05 00 02 FF 00"));
+    if (n < 2) Serial.println(F("ERR give hex bytes, e.g. crc 01 05 00 12 FF 00"));
     else {
       uint16_t c = modbusCrc16(f, n);
       f[n] = c & 0xFF; f[n + 1] = c >> 8;
@@ -607,6 +642,7 @@ static void handleCommand(char* line) {
     settingsFactoryReset();
     modbusConfigReset();                           // Modbus tab back to config.h defaults
     aiCfgReset();                                  // Analog tab back to config.h defaults
+    doStateClear();                                // relays start OFF after the restart
     Serial.println(F("settings reset to secrets.h defaults - restarting"));
     Serial.flush(); delay(200); ESP.restart();
   }
@@ -682,15 +718,31 @@ static void setupExpanders() {
   }
   Serial.printf("[DI] TCA6408A @0x%02X : %s\n", diExp.address(), io.diOk ? "OK" : "NOT FOUND");
 
-  // ---- DO expander: outputs, all relays OFF (write output reg BEFORE direction) ----
+  // ---- DO expander: outputs (write output reg BEFORE direction, so no glitch) ----
+  // Relays start in the state saved before the power cut, or all OFF
+  // (DO_RESTORE_AT_BOOT 0, nothing saved yet, or "factory").
+  uint8_t start = DO_RESTORE_AT_BOOT ? doStateLoad() : 0x00;
   if (doFound) {
-    bool ok = doExp.writeOutputs(0x00) && doExp.writeReg(TCA6408::POLARITY, 0x00)
+    uint8_t img = 0x00;
+    for (uint8_t i = 0; i < 8; i++) if ((start >> i) & 1) img |= (1 << DO_BIT[i]);
+    bool ok = doExp.writeOutputs(img) && doExp.writeReg(TCA6408::POLARITY, 0x00)
               && doExp.setDirection(0x00);
     io.doOk = ok;
-    doShadow = 0x00;
+    doShadow = ok ? img : 0x00;
+    for (uint8_t i = 0; i < 8; i++) io.doState[i] = ok && ((start >> i) & 1);
+    doSaved = ok ? start : 0x00;
   }
-  Serial.printf("[DO] TCA6408A @0x%02X : %s\n", DO_EXP_ADDR,
-                io.doOk ? "OK (all relays OFF)" : (expanderConflict ? "DISABLED" : "NOT FOUND"));
+  if (io.doOk) {
+    Serial.printf("[DO] TCA6408A @0x%02X : OK, relays ", DO_EXP_ADDR);
+    if (!start) Serial.println(F("all OFF"));
+    else {
+      Serial.print(F("restored ON:"));
+      for (uint8_t i = 0; i < 8; i++) if ((start >> i) & 1) Serial.printf(" DO%u", i + 1);
+      Serial.println();
+    }
+  } else {
+    Serial.printf("[DO] TCA6408A @0x%02X : %s\n", DO_EXP_ADDR, expanderConflict ? "DISABLED" : "NOT FOUND");
+  }
 
   pinMode(PIN_DI_INT, INPUT_PULLUP);              // R177 already pulls up
   attachInterrupt(digitalPinToInterrupt(PIN_DI_INT), onDiInt, FALLING);
@@ -759,7 +811,7 @@ void setup() {
   Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL, I2C_FREQ_HZ);
   i2cScan();
 
-  setupExpanders();                        // relays OFF
+  setupExpanders();                        // relays: saved state (or OFF)
   setupAdc();
 
   io.rtcOk = i2cPresent(RTC_ADDR) && rtcRead(io.timestamp);
@@ -793,6 +845,7 @@ void loop() {
   serviceSerial();                         // serial commands
   uplinkService();                         // MQTT telemetry, GSM bring-up
   doCmdService();                          // relay commands from the cloud -> ACK
+  serviceDoSave();                         // relay states -> flash (kept over a power cut)
   serviceTimeSync();                       // NTP -> RTC (UTC)
   webconfigService();                      // captive-portal DNS, restart after Save
   delay(2);                                // let lower-priority work run

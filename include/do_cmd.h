@@ -6,18 +6,20 @@
 //  goes out on RS485 - the frame only describes what to do with DO1..DO8.
 //
 //  Topics (per board, <base> = <prefix>/<group>/<deviceID>):
-//    <base>/cmd       cloud -> board   {"cmd":"01 06 00 10 00 01 49 CF","ts":1797400000,"mid":1}
-//    <base>/cmd/ack   board -> cloud   {"mid":1,"ret":0,"resp":"01 06 00 10 00 01 49 CF",
-//                                       "DO":[1,0,0,0,0,0,0,0]}
+//    <base>/cmd       cloud -> board   {"cmd":"01 05 00 10 FF 00 8D FF","ts":1797400000,"mid":1}
+//    <base>/cmd/ack   board -> cloud   {"mid":1,"ret":0}
+//                     (Modbus reply and relay states are printed on serial only;
+//                      the relay states reach the cloud in the normal telemetry)
 //
 //  Supported frames:
-//    06 Write Single Register   ID 06 00 rr 00 01 / 00 00 CRC   ON / OFF   (agreed format)
-//                               rr = CMD_DO_REG_BASE (0x10) + 0..7 = DO1..DO8
-//                               01 06 00 10 00 01 49 CF = DO1 ON, 01 06 00 17 00 00 39 CE = DO8 OFF
-//  and the standard coil functions (address 0..7 = DO1..DO8):
-//    05 Write Single Coil       ID 05 00 aa FF 00 / 00 00 CRC   ON / OFF
-//    0F Write Multiple Coils    ID 0F 00 aa 00 qq 01 bb CRC     bit 0 of bb = address aa
+//  Coil functions, coil aa = CMD_DO_COIL_BASE (0x10) + 0..7 = DO1..DO8:
+//    05 Write Single Coil       ID 05 00 aa FF 00 / 00 00 CRC   ON / OFF   (agreed format)
+//                               01 05 00 10 FF 00 8D FF = DO1 ON, 01 05 00 17 00 00 7D CE = DO8 OFF
+//    0F Write Multiple Coils    ID 0F 00 aa 00 qq 01 bb CRC     bit 0 of bb = coil aa
 //    01 Read Coils              ID 01 00 aa 00 qq CRC           reply carries the states
+//  and (older format, still accepted):
+//    06 Write Single Register   ID 06 00 rr 00 01 / 00 00 CRC   ON / OFF
+//                               rr = CMD_DO_REG_BASE (0x10) + 0..7 = DO1..DO8
 //
 //  "ret" codes:
 //    0 Success            relay(s) switched and read back from the expander

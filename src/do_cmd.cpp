@@ -58,7 +58,7 @@ static int hexNibble(char c) {
   return -1;
 }
 
-// "01 05 00 02 FF 00 2D FA" or "01050002FF002DFA" -> bytes. 0 = not valid hex.
+// "01 05 00 12 FF 00 2C 3F" or "01050012FF002C3F" -> bytes. 0 = not valid hex.
 size_t hexToBytes(const char* s, uint8_t* out, size_t max) {
   size_t n = 0;
   int hi = -1;
@@ -132,16 +132,20 @@ static void midForAck(const char* raw, bool quoted, char* out, size_t max) {
   else             snprintf(out, max, "\"%s\"", clean);
 }
 
-static void buildAck(char* out, size_t max, const char* mid, CmdRet ret,
-                     const uint8_t* resp, size_t rlen, bool haveDo, uint8_t doStates) {
+// ACK published to <base>/cmd/ack: only {"mid":..,"ret":..}
+static void buildAck(char* out, size_t max, const char* mid, CmdRet ret) {
+  snprintf(out, max, "{\"mid\":%s,\"ret\":%u}", mid, (unsigned)ret);
+}
+
+// Details for the serial log only (not sent): Modbus reply frame and relay states
+static void printDetails(const uint8_t* resp, size_t rlen, bool haveDo, uint8_t doStates) {
   char hex[CMD_MAX_FRAME * 3 + 1];
   bytesToHex(resp, rlen, hex, sizeof(hex));
-  int k = snprintf(out, max, "{\"mid\":%s,\"ret\":%u,\"resp\":\"%s\"", mid, (unsigned)ret, hex);
-  if (haveDo && k > 0 && (size_t)k < max)
-    k += snprintf(out + k, max - k, ",\"DO\":[%u,%u,%u,%u,%u,%u,%u,%u]",
-                  doStates & 1, (doStates >> 1) & 1, (doStates >> 2) & 1, (doStates >> 3) & 1,
-                  (doStates >> 4) & 1, (doStates >> 5) & 1, (doStates >> 6) & 1, (doStates >> 7) & 1);
-  if (k > 0 && (size_t)k < max) snprintf(out + k, max - k, "}");
+  Serial.printf("[CMD]   reply \"%s\"", hex);
+  if (haveDo) Serial.printf("  DO1-8 [%u,%u,%u,%u,%u,%u,%u,%u]",
+                            doStates & 1, (doStates >> 1) & 1, (doStates >> 2) & 1, (doStates >> 3) & 1,
+                            (doStates >> 4) & 1, (doStates >> 5) & 1, (doStates >> 6) & 1, (doStates >> 7) & 1);
+  Serial.println();
 }
 
 // Modbus exception reply: ID, function | 0x80, code, CRC
@@ -177,8 +181,9 @@ static void rememberMid(const char* mid, int8_t ret, const char* ack) {
 static void answer(const char* mid, CmdRet ret, const uint8_t* resp, size_t rlen,
                    bool haveDo, uint8_t doStates) {
   char ack[ACK_MAX];
-  buildAck(ack, sizeof(ack), mid, ret, resp, rlen, haveDo, doStates);
+  buildAck(ack, sizeof(ack), mid, ret);
   rememberMid(mid, (int8_t)ret, ack);
+  if (rlen || haveDo) printDetails(resp, rlen, haveDo, doStates);
   Serial.printf("[CMD] ack %s\n", ack);
   if (hw.publishAck) hw.publishAck(ack);
 }
@@ -189,10 +194,13 @@ static uint8_t checkFrame(const uint8_t* f, size_t n) {
   uint8_t fc = f[1];
   uint16_t a = (f[2] << 8) | f[3];
   uint16_t v = (n >= 6) ? ((f[4] << 8) | f[5]) : 0;
+  // coil functions: address CMD_DO_COIL_BASE + 0..7 = DO1..DO8
+  bool coilOk = a >= CMD_DO_COIL_BASE && a <= CMD_DO_COIL_BASE + 7;
+  uint16_t o = a - CMD_DO_COIL_BASE;                   // 0..7 when coilOk
   switch (fc) {
     case 0x05:                                          // write single coil
       if (n != 8) return 3;
-      if (a > 7) return 2;
+      if (!coilOk) return 2;
       if (v != 0xFF00 && v != 0x0000) return 3;
       return 0;
     case 0x06:                                          // write single register: base + 0..7
@@ -203,13 +211,13 @@ static uint8_t checkFrame(const uint8_t* f, size_t n) {
     case 0x01:                                          // read coils (v = quantity)
       if (n != 8) return 3;
       if (v < 1 || v > 8) return 3;
-      if (a > 7 || a + v > 8) return 2;
+      if (!coilOk || o + v > 8) return 2;
       return 0;
     case 0x0F: {                                        // write multiple coils (v = quantity)
       if (n < 10) return 3;
       uint8_t bc = f[6];
       if (v < 1 || v > 8 || bc != 1 || n != (size_t)(7 + bc + 2)) return 3;
-      if (a > 7 || a + v > 8) return 2;
+      if (!coilOk || o + v > 8) return 2;
       return 0;
     }
     default:
@@ -313,6 +321,7 @@ void doCmdService() {
   uint8_t fc = f[1];
   uint16_t a = (f[2] << 8) | f[3];
   uint16_t v = (f[4] << 8) | f[5];
+  uint8_t o = (uint8_t)(a - CMD_DO_COIL_BASE);          // coil functions: 0..7 = DO1..DO8
   uint8_t resp[CMD_MAX_FRAME];
   size_t rl = 0;
   uint8_t states = 0;
@@ -323,16 +332,16 @@ void doCmdService() {
     if (!hw.readDo || !(haveStates = hw.readDo(states))) ret = RET_HW;
     else {
       resp[0] = f[0]; resp[1] = 0x01; resp[2] = 1;
-      resp[3] = (states >> a) & (uint8_t)((1u << v) - 1);
+      resp[3] = (states >> o) & (uint8_t)((1u << v) - 1);
       rl = addCrc(resp, 4);
     }
   } else {
     uint8_t mask = 0, values = 0;
-    if (fc == 0x05)      { mask = 1 << a; values = (v == 0xFF00) ? mask : 0; }
+    if (fc == 0x05)      { mask = 1 << o; values = (v == 0xFF00) ? mask : 0; }
     else if (fc == 0x06) { mask = 1 << (a - CMD_DO_REG_BASE); values = v ? mask : 0; }
     else {                                              // 0x0F
-      mask   = (uint8_t)(((1u << v) - 1) << a);
-      values = (uint8_t)(f[7] << a) & mask;
+      mask   = (uint8_t)(((1u << v) - 1) << o);
+      values = (uint8_t)(f[7] << o) & mask;
     }
     if (!hw.writeDo || !hw.writeDo(mask, values))          ret = RET_HW;
     else if (!hw.readDo || !(haveStates = hw.readDo(states))) ret = RET_HW;

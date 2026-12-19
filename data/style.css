@@ -152,8 +152,8 @@ body.loading main{visibility:hidden;animation:show 0s 4s forwards}   /* hidden u
 .aitab td{vertical-align:middle}
 .aitab input[type=number]{max-width:140px;height:34px}
 .aitab tr.off input[type=number]{opacity:.45}
-.aitab .cnt b{font-size:15px;font-weight:600}
-.aitab .cnt small{display:block;color:var(--muted);font-size:11px}
+.aitab .cnt b{font-size:17px;font-weight:700}
+.aitab .cnt small{display:block;color:var(--muted);font-size:11px;font-weight:400}
 .toggle{position:relative;display:inline-block;width:40px;height:22px;margin:0}
 .toggle input{opacity:0;width:0;height:0}
 .toggle span{position:absolute;inset:0;background:#d1d5db;border-radius:99px;cursor:pointer;transition:background .2s}
