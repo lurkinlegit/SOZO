@@ -24,7 +24,7 @@
 #include <Arduino.h>
 #include "mode_select.h"
 
-#define FW_VERSION        "0.4.0-dev"
+#define FW_VERSION        "0.5.0"
 #define PUBLISH_MS        10000          // telemetry interval, Ethernet / WiFi
 #define PUBLISH_MS_GSM    60000          // telemetry interval, GSM (data costs)
 
