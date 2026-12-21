@@ -8,6 +8,8 @@
 #include "board_pins.h"
 #include "secrets.h"
 #include "settings.h"
+#include "do_cmd.h"
+#include <freertos/queue.h>
 
 // Older secrets.h files may not have the GSM lines yet
 #ifndef GSM_APN
@@ -51,7 +53,10 @@ static const uint32_t GSM_BAUD_ALT[] = { 4800, 9600, 57600, 38400, 19200, 2400, 
 static LinkMode   linkMode = LINK_ETH;
 static char       deviceId[16];         // "98c377a1678c"
 static char       macStr[20];           // "98:c3:77:a1:67:8c"
-static char       tTelemetry[128];      // Org_sozo/Ficus_GW/<deviceID>
+static char       tTelemetry[128];      // <prefix>/Ficus-GW/<deviceID>, prefix from Settings
+static char       tCmd[136];            // <tTelemetry>/cmd      relay commands from the cloud
+static char       tAck[140];            // <tTelemetry>/cmd/ack  answers to them
+#define ACK_JSON_MAX 200
 
 static esp_mqtt_client_handle_t mqtt = nullptr;
 static volatile bool mqttConnected = false;
@@ -79,6 +84,8 @@ const char* uplinkLinkTag() {
   }
 }
 
+bool uplinkHasIp() { return haveIp; }
+
 String uplinkIp() {
   if (!haveIp) return String("");
   switch (linkMode) {
@@ -94,6 +101,8 @@ static int signalDbm() {
   if (linkMode == LINK_GSM && gsmCsq >= 0 && gsmCsq <= 31) return -113 + 2 * gsmCsq;
   return 0;
 }
+
+int uplinkSignalDbm() { return signalDbm(); }
 
 // Signal quality on the GSM "CSQ" scale for every link: 0..31, 99 = unknown.
 // WiFi RSSI is mapped onto the same scale (CSQ = (dBm + 113) / 2).
@@ -125,6 +134,20 @@ static void onMqttEvent(void*, esp_event_base_t, int32_t id, void* data) {
     case MQTT_EVENT_CONNECTED:
       mqttConnected = true;
       Serial.printf("[MQTT] connected as %s over %s\n", deviceId, uplinkLinkTag());
+      // (re)subscribe after every connect: clean session forgets subscriptions
+      if (esp_mqtt_client_subscribe_single(mqtt, tCmd, 1) >= 0)
+        Serial.printf("[MQTT] listening for relay commands on %s\n", tCmd);
+      else
+        Serial.println(F("[MQTT] subscribe to the command topic failed"));
+      break;
+    case MQTT_EVENT_DATA:
+      // relay command; only whole messages (a command is far below one MQTT buffer)
+      if (ev->topic_len == (int)strlen(tCmd) && !strncmp(ev->topic, tCmd, ev->topic_len)) {
+        if (ev->current_data_offset == 0 && ev->data_len == ev->total_data_len)
+          doCmdReceive(ev->data, ev->data_len);
+        else
+          Serial.println(F("[CMD] message too long - ignored"));
+      }
       break;
     case MQTT_EVENT_DISCONNECTED:
       mqttConnected = false;
@@ -178,8 +201,11 @@ static void onNetEvent(arduino_event_id_t event) {
   switch (event) {
     // Ethernet
     case ARDUINO_EVENT_ETH_START:        ETH.setHostname(deviceId); break;
-    case ARDUINO_EVENT_ETH_CONNECTED:    Serial.println(F("[ETH] cable connected")); break;
-    case ARDUINO_EVENT_ETH_GOT_IP:       onGotIp("ETH"); break;
+    case ARDUINO_EVENT_ETH_CONNECTED:
+      Serial.println(F("[ETH] cable connected"));
+      if (gSet.ethStatic && !haveIp) onGotIp("ETH");          // static IP: no DHCP answer to wait for
+      break;
+    case ARDUINO_EVENT_ETH_GOT_IP:       if (!(gSet.ethStatic && haveIp)) onGotIp("ETH"); break;
     case ARDUINO_EVENT_ETH_DISCONNECTED: haveIp = false; Serial.println(F("[ETH] cable disconnected")); break;
     case ARDUINO_EVENT_ETH_LOST_IP:      haveIp = false; Serial.println(F("[ETH] lost IP")); break;
     // WiFi
@@ -196,10 +222,25 @@ static void onNetEvent(arduino_event_id_t event) {
 // ----------------------------------------------------------------------------
 static void startEthernet() {
   ethSPI.begin(PIN_ETH_CLK, PIN_ETH_MISO, PIN_ETH_MOSI);
-  if (ETH.begin(ETH_PHY_W5500, 1, PIN_ETH_CS, PIN_ETH_INT, PIN_ETH_RST, ethSPI))
-    Serial.println(F("[ETH] W5500 started, waiting for cable + DHCP ..."));
-  else
+  if (!ETH.begin(ETH_PHY_W5500, 1, PIN_ETH_CS, PIN_ETH_INT, PIN_ETH_RST, ethSPI)) {
     Serial.println(F("[ETH] W5500 init FAILED - check SPI wiring / 25 MHz crystal / 3V3"));
+    return;
+  }
+  if (!gSet.ethStatic) {
+    Serial.println(F("[ETH] W5500 started, waiting for cable + DHCP ..."));
+    return;
+  }
+  // Static IP (Settings page). DNS empty = the gateway answers DNS.
+  IPAddress ip, mask, gw, dns;
+  ip.fromString(gSet.ethIp);
+  mask.fromString(gSet.ethMask);
+  gw.fromString(gSet.ethGw);
+  if (!gSet.ethDns[0] || !dns.fromString(gSet.ethDns)) dns = gw;
+  if (ETH.config(ip, gw, mask, dns))
+    Serial.printf("[ETH] W5500 started, static IP %s / %s, gateway %s, DNS %s - waiting for cable ...\n",
+                  gSet.ethIp, gSet.ethMask, gSet.ethGw, dns.toString().c_str());
+  else
+    Serial.println(F("[ETH] static IP could not be set - check the Ethernet settings"));
 }
 
 // ----------------------------------------------------------------------------
@@ -246,9 +287,27 @@ static volatile bool probeReq = false;
 static char          txBuf[TELEMETRY_MAX];
 static volatile size_t txLen = 0;
 static volatile bool txPending = false;
+static QueueHandle_t gsmAckQ = nullptr;           // relay-command ACKs for the gsm task
+
+// GSM ACK handling. The N706 drops the MQTT link when a publish follows right
+// after it delivered a message (seen on the board: "ERROR" + "+MQTTDISCONNED:
+// Link Closed" ~100 ms after the command; Ethernet / WiFi are fine). So an ACK
+// waits GSM_ACK_DELAY_MS after the last incoming message and after (re)connecting,
+// and a failed ACK is kept and sent again after the reconnect (up to
+// GSM_ACK_TRIES times). Serial "gsmack <ms> <qos>" changes delay / QoS for tests.
+#define GSM_ACK_DELAY_MS   1500
+#define GSM_ACK_QOS        1
+#define GSM_ACK_TRIES      3
+static volatile uint32_t gsmAckDelayMs = GSM_ACK_DELAY_MS;
+static volatile uint8_t  gsmAckQos     = GSM_ACK_QOS;
+static volatile uint32_t lastSubMs     = 0;     // millis() of the last message from the modem / login
+static char              ackHeld[ACK_JSON_MAX]; // ACK waiting to be sent (gsm task only)
+static bool              ackIsHeld = false;
+static uint8_t           ackTries  = 0;
 
 static char   lineBuf[600];
 static size_t lineLen = 0;
+static volatile bool gsmRaw = false;    // serial "gsmraw 1": print every line from the modem
 
 // Reads one reply line (without CR/LF, empty lines skipped). false on timeout.
 static bool readLine(uint32_t timeoutMs) {
@@ -260,6 +319,7 @@ static bool readLine(uint32_t timeoutMs) {
       if (c == '\n') {
         if (lineLen == 0) continue;
         lineBuf[lineLen] = 0; lineLen = 0;
+        if (gsmRaw) Serial.printf("[RAW] %s\n", lineBuf);
         return true;
       }
       if (lineLen < sizeof(lineBuf) - 1) lineBuf[lineLen++] = c;
@@ -276,15 +336,27 @@ static bool handleUrc(const char* l) {
     Serial.printf("[GSM] modem reports MQTT disconnected (%s)\n", l);
     return true;
   }
-  if (!strncmp(l, "+MQTTSUB:", 9)) {                 // incoming message (no subscriptions yet)
-    Serial.printf("[GSM] message from broker: %s\n", l);
+  // Message on a subscribed topic (relay command). The modem puts it on the
+  // same line ("+MQTTSUB: ...,{...}") or on the next line: take the JSON
+  // object from the first '{' to the last '}'.
+  static bool subPending = false;
+  bool sub = !strncmp(l, "+MQTTSUB:", 9);
+  if (sub || (subPending && l[0] == '{')) {
+    lastSubMs = millis();                               // hold ACKs back for a moment (see GSM_ACK_*)
+    const char* a = strchr(l, '{');
+    const char* b = strrchr(l, '}');
+    if (a && b && b > a) { subPending = false; doCmdReceive(a, b - a + 1); }
+    else if (sub) subPending = true;                    // payload follows on the next line
     return true;
   }
   return false;
 }
 
 static void drainUrcs() {
-  while (readLine(0)) handleUrc(lineBuf);
+  // unknown lines the modem sends by itself are printed, so a new URC format
+  // (e.g. a different name for incoming MQTT messages) shows up in the log
+  while (readLine(0))
+    if (!handleUrc(lineBuf) && strcmp(lineBuf, "OK")) Serial.printf("[GSM] modem says: %s\n", lineBuf);
 }
 
 // Sends one AT command and collects the reply up to OK / ERROR / timeout.
@@ -326,6 +398,51 @@ static void extractId(const String& r, char* out, size_t n, size_t minLen) {
 static int replyInt(const String& r) {
   int p = r.indexOf(':');
   return p < 0 ? -1 : r.substring(p + 1).toInt();
+}
+
+// ---- network time (GSM): AT+CCLK? -> "yy/MM/dd,hh:mm:ss+zz" (local time, zz =
+// quarter hours from UTC). Only valid when the operator sends its time (NITZ):
+// a modem without it reports a date before 2025, which is ignored.
+static volatile uint32_t gsmTimeEpoch = 0;   // UTC seconds at gsmTimeMs, 0 = unknown
+static volatile uint32_t gsmTimeMs    = 0;
+
+static int32_t civilDays(int y, unsigned m, unsigned d) {      // days since 1970-01-01
+  y -= m <= 2;
+  const int era = (y >= 0 ? y : y - 399) / 400;
+  const unsigned yoe = (unsigned)(y - era * 400);
+  const unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+  const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  return era * 146097 + (int32_t)doe - 719468;
+}
+
+// "+CCLK: \"25/12/19,16:50:12+22\"" -> Unix seconds UTC; 0 if missing / not plausible
+uint32_t parseCclk(const char* r) {
+  const char* q = strchr(r, '"');
+  if (!q) return 0;
+  int Y, M, D, h, m, s, tz = 0;
+  char sign = '+';
+  int n = sscanf(q + 1, "%d/%d/%d,%d:%d:%d%c%d", &Y, &M, &D, &h, &m, &s, &sign, &tz);
+  if (n < 6) return 0;
+  if (Y < 100) Y += (Y >= 70) ? 1900 : 2000;              // "70/01/01" = modem default, 1970
+  if (Y < 2025 || Y > 2099 || M < 1 || M > 12 || D < 1 || D > 31 || h > 23 || m > 59 || s > 59) return 0;
+  int32_t t = civilDays(Y, M, D) * 86400 + h * 3600 + m * 60 + s;
+  if (n == 8) t -= (sign == '-' ? -1 : 1) * tz * 15 * 60;        // local -> UTC
+  return (uint32_t)t;
+}
+
+static void readNetTime() {
+  String r;
+  if (!at("AT+CCLK?", &r)) return;
+  uint32_t t = parseCclk(r.c_str());
+  if (!t) return;
+  gsmTimeMs    = millis();
+  gsmTimeEpoch = t;
+}
+
+uint32_t uplinkNetworkTime() {
+  uint32_t t = gsmTimeEpoch;
+  if (linkMode != LINK_GSM || !t) return 0;
+  return t + (millis() - gsmTimeMs) / 1000;
 }
 
 static void readCsq() {
@@ -581,15 +698,22 @@ static bool stepMqtt() {
   }
   gsmLost = false;
   mqttConnected = true;
+  readNetTime();
+  lastSubMs = millis();                                  // first ACK after a login also waits
   Serial.printf("[MQTT] connected as %s over gsm\n", deviceId);
+
+  // relay commands from the cloud (clean session: subscribe after every login)
+  snprintf(cmd, sizeof(cmd), "AT+MQTTSUB=\"%s\",1", tCmd);
+  if (at(cmd, &r, 10000)) Serial.printf("[MQTT] listening for relay commands on %s\n", tCmd);
+  else Serial.printf("[GSM] subscribe to %s failed: %s - relay commands will not arrive\n", tCmd, r.c_str());
   return true;
 }
 
 // ---- step 5: publish ----
-static bool gsmPublish(const char* topic, const char* data, size_t n) {
+static bool gsmPublish(const char* topic, const char* data, size_t n, uint8_t qos = 1) {
   drainUrcs();
   char cmd[200];
-  snprintf(cmd, sizeof(cmd), "AT+MQTTPUBS=0,1,\"%s\",%u", topic, (unsigned)n);  // retain 0, QoS 1
+  snprintf(cmd, sizeof(cmd), "AT+MQTTPUBS=0,%u,\"%s\",%u", (unsigned)qos, topic, (unsigned)n);  // retain 0
   mdm.print(cmd);
   mdm.print("\r");
 
@@ -725,7 +849,23 @@ static void gsmTask(void*) {
         else if (!probeReq) gsmRetry("MQTT login");
         break;
 
-      case S_ONLINE:
+      case S_ONLINE: {
+        // relay-command ACK: one at a time, GSM_ACK_DELAY_MS after the last incoming
+        // message; a failed one is kept and sent again after the reconnect
+        if (!ackIsHeld && gsmAckQ && xQueueReceive(gsmAckQ, ackHeld, 0) == pdTRUE) { ackIsHeld = true; ackTries = 0; }
+        if (ackIsHeld && millis() - lastSubMs >= gsmAckDelayMs) {
+          if (gsmPublish(tAck, ackHeld, strlen(ackHeld), gsmAckQos)) {
+            Serial.printf("[GSM] ACK sent %s%s\n", ackHeld, ackTries ? " (after reconnect)" : "");
+            ackIsHeld = false;
+          } else if (++ackTries >= GSM_ACK_TRIES) {
+            Serial.printf("[GSM] ACK %s not sent after %u tries - dropped\n", ackHeld, (unsigned)ackTries);
+            ackIsHeld = false;
+          } else {
+            Serial.printf("[GSM] ACK publish failed - kept, sent again after reconnect (try %u of %u)\n",
+                          (unsigned)ackTries, (unsigned)GSM_ACK_TRIES);
+            if (!mqttStateOk()) gsmLost = true;
+          }
+        }
         if (txPending) {
           bool ok = gsmPublish(tTelemetry, txBuf, txLen);
           if (ok) published++; else failed++;
@@ -736,6 +876,7 @@ static void gsmTask(void*) {
         if (millis() - lastCheck >= GSM_CHECK_MS) {
           lastCheck = millis();
           readCsq();
+          readNetTime();                                 // for the RTC check (netcheck.cpp)
           if (!mqttStateOk()) gsmLost = true;
         }
         if (gsmLost) {
@@ -747,6 +888,7 @@ static void gsmTask(void*) {
           vTaskDelay(pdMS_TO_TICKS(20));
         }
         break;
+      }
 
       default:
         vTaskDelay(pdMS_TO_TICKS(100));
@@ -761,6 +903,7 @@ static void startGsm() {
   digitalWrite(PIN_GSM_PWRKEY, LOW);    // GPIO HIGH = key pressed (via transistor)
   digitalWrite(PIN_GSM_RESET, LOW);     // GPIO HIGH = reset asserted (via transistor)
   Serial.println(F("[GSM] starting (modem's own MQTT client over AT commands) ..."));
+  if (!gsmAckQ) gsmAckQ = xQueueCreate(4, ACK_JSON_MAX);
   xTaskCreatePinnedToCore(gsmTask, "gsm", 6144, nullptr, 1, &gsmTaskHandle, 0);
 }
 
@@ -768,6 +911,19 @@ void uplinkGsmProbe() {
   if (linkMode != LINK_GSM || !gsmTaskHandle) { Serial.println(F("ERR gsmprobe: link mode is not GSM")); return; }
   probeReq = true;
   Serial.println(F("OK probe starts after the current GSM step (up to ~30 s)"));
+}
+
+void uplinkGsmRaw(bool on) {
+  gsmRaw = on;
+  Serial.printf("OK raw modem log %s\n", on ? "ON - every line from the N706 is printed as [RAW]" : "OFF");
+}
+
+void uplinkGsmAckTune(uint32_t delayMs, uint8_t qos) {
+  if (delayMs > 10000 || qos > 1) { Serial.println(F("ERR gsmack <delay ms 0-10000> <qos 0|1>")); return; }
+  gsmAckDelayMs = delayMs;
+  gsmAckQos     = qos;
+  Serial.printf("OK GSM ACK: %lu ms after the command, QoS %u (until restart; default %u ms, QoS %u)\n",
+                (unsigned long)delayMs, (unsigned)qos, (unsigned)GSM_ACK_DELAY_MS, (unsigned)GSM_ACK_QOS);
 }
 
 void uplinkModemCmd(const char* cmd) {
@@ -789,7 +945,9 @@ void uplinkBegin(LinkMode mode) {
            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
   snprintf(macStr, sizeof(macStr), "%02x:%02x:%02x:%02x:%02x:%02x",
            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-  snprintf(tTelemetry, sizeof(tTelemetry), "%s/%s/%s",        MQTT_PREFIX, MQTT_GROUP, deviceId);
+  snprintf(tTelemetry, sizeof(tTelemetry), "%s/%s/%s",        gSet.mqttPrefix, MQTT_GROUP, deviceId);
+  snprintf(tCmd, sizeof(tCmd), "%s/cmd", tTelemetry);
+  snprintf(tAck, sizeof(tAck), "%s/cmd/ack", tTelemetry);
   Serial.printf("[UPLINK] device %s (MAC %s), link %s, topic %s\n",
                 deviceId, macStr, uplinkLinkTag(), tTelemetry);
 
@@ -831,6 +989,21 @@ void uplinkService() {
   if (id >= 0) published++; else failed++;
 }
 
+// ACK for a relay command (called by do_cmd.cpp from any task). Not retained,
+// QoS 1. Dropped (with a log line) when the link is down - the cloud then sees
+// no ACK and can send the command again.
+void uplinkPublishAck(const char* json) {
+  size_t n = strlen(json);
+  if (!mqttConnected) { Serial.println(F("[CMD] not connected - ACK not sent")); return; }
+  if (linkMode == LINK_GSM) {
+    char buf[ACK_JSON_MAX];
+    strlcpy(buf, json, sizeof(buf));
+    if (!gsmAckQ || xQueueSend(gsmAckQ, buf, 0) != pdTRUE) Serial.println(F("[CMD] ACK queue full - ACK not sent"));
+    return;
+  }
+  if (esp_mqtt_client_enqueue(mqtt, tAck, json, n, 1, 0, true) < 0) Serial.println(F("[CMD] ACK publish failed"));
+}
+
 void uplinkPrintStatus() {
   static const char* gsmNames[] = { "off", "waking", "SIM / network", "data link",
                                     "MQTT login", "online" };
@@ -838,7 +1011,7 @@ void uplinkPrintStatus() {
                 haveIp ? uplinkIp().c_str() : "none");
   if (linkMode == LINK_GSM) Serial.printf("modem %s @ %lu baud | ", gsmNames[gsmStep], (unsigned long)gsmBaud);
   if (linkMode != LINK_ETH) Serial.printf("signal %d dBm | ", signalDbm());
-  Serial.printf("mqtt %s | sent %lu, failed %lu | topic %s\n",
+  Serial.printf("mqtt %s | sent %lu, failed %lu | topic %s | commands %s\n",
                 mqttConnected ? "connected" : "not connected",
-                (unsigned long)published, (unsigned long)failed, tTelemetry);
+                (unsigned long)published, (unsigned long)failed, tTelemetry, tCmd);
 }

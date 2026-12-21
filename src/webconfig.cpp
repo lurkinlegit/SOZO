@@ -8,6 +8,13 @@
 #include "settings.h"
 #include "uplink.h"
 #include "modbus_rtu.h"
+#include "ai_cfg.h"
+#include "dio_cfg.h"
+#include "ota.h"
+#include "fault.h"
+#include "status_led.h"
+#include <esp_ota_ops.h>
+#include "netcheck.h"
 
 // =============================================================================
 //  Web files (index.html, settings.html, login.html, modbus.html, style.css,
@@ -23,6 +30,12 @@
 //    GET  /api/modbus     Modbus line + register groups     (login)
 //    POST /api/modbus     save + use at once (no restart)   (login)
 //    POST /api/modbus/test  read the posted groups once, nothing saved (login)
+//    GET  /api/ai         analog channels: enable, min, max  (login)
+//    POST /api/ai         save, used at once (no restart)    (login)
+//    GET  /api/dio        digital channels: DI / DO enabled  (login)
+//    POST /api/dio        save, used at once (no restart)    (login)
+//    GET  /api/ota        running firmware version / slot     (login)
+//    POST /api/ota        firmware.bin as the body -> flash -> restart (login)
 //
 //  Server: ESP-IDF esp_http_server (part of the ESP32 core, nothing to install).
 //  It runs in its own FreeRTOS task and serves several connections; idle ones
@@ -72,6 +85,8 @@ static const char* statusLine(int code) {
     case 400: return "400 Bad Request";
     case 401: return "401 Unauthorized";
     case 404: return "404 Not Found";
+    case 408: return "408 Request Timeout";
+    case 409: return "409 Conflict";
     case 413: return "413 Payload Too Large";
     case 429: return "429 Too Many Requests";
     case 503: return "503 Service Unavailable";
@@ -201,16 +216,34 @@ static esp_err_t apiStatus(httpd_req_t* r) {
   if (!loggedIn(r)) return sendError(r, 401, "Login required");
   static char buf[TELEMETRY_MAX];
   static char ai[1024];
+  static char dio[400];
   buildTelemetryJson(buf, sizeof(buf), 0);
-  buildAiScaledJson(ai, sizeof(ai));               // scaled values (config.h), page only
+  buildAiScaledJson(ai, sizeof(ai));               // per channel: mA, count, value, status
+  buildDioJson(dio, sizeof(dio));                  // per DI / DO: enabled, live state
   String j = "{\"link\":\"";
   j += uplinkLinkTag();
   j += "\",\"mqtt\":";
   j += uplinkMqttConnected() ? "true" : "false";
+  j += ",\"internet\":\"";                     // "ok" / "down" / "unknown" (not checked yet)
+  j += netStateName(netCheckState());
+  j += "\",\"inet_age\":";                        // seconds since the check
+  j += String(netCheckAgeS());
+  j += ",\"csq\":";                              // signal, CSQ scale 0..31 (99 = unknown / Ethernet)
+  j += String(uplinkSigQ());
+  j += ",\"dbm\":";                              // same in dBm (GSM: -113 + 2 x CSQ, WiFi: RSSI)
+  j += String(uplinkSignalDbm());
   j += ",\"ap\":\"";
   j += apSsid;
-  j += "\",\"fw\":\"" FW_VERSION "\",\"ai\":";
+  j += "\",\"fw\":\"" FW_VERSION "\",\"faults\":";
+  {
+    char fj[300];                                  // ["RS485 COM-ERROR - ...", ...], [] = none
+    faultJson(fj, sizeof(fj));
+    j += fj;
+  }
+  j += ",\"ai\":";
   j += ai;
+  j += ",\"dio\":";
+  j += dio;
   j += ",\"payload\":";
   j += buf;
   j += "}";
@@ -254,6 +287,12 @@ static esp_err_t apiSettingsGet(httpd_req_t* r) {
   j += "\",\"apn\":\""       + jsonEsc(gSet.apn);
   j += "\",\"mqtt_uri\":\""  + jsonEsc(gSet.mqttUri);
   j += "\",\"mqtt_user\":\"" + jsonEsc(gSet.mqttUser);
+  j += "\",\"mqtt_prefix\":\"" + jsonEsc(gSet.mqttPrefix);
+  j += "\",\"eth_mode\":\""  + String(gSet.ethStatic ? "static" : "dhcp");
+  j += "\",\"eth_ip\":\""    + jsonEsc(gSet.ethIp);
+  j += "\",\"eth_mask\":\""  + jsonEsc(gSet.ethMask);
+  j += "\",\"eth_gw\":\""    + jsonEsc(gSet.ethGw);
+  j += "\",\"eth_dns\":\""   + jsonEsc(gSet.ethDns);
   j += "\",\"location\":\""  + jsonEsc(gSet.location);
   j += "\",\"name\":\""      + jsonEsc(gSet.name);
   j += "\"}";                                      // passwords are never sent back
@@ -383,6 +422,78 @@ static esp_err_t apiModbusTest(httpd_req_t* r) {
   return sendJson(r, 200, String("{\"ok\":true,\"stopped\":") + (stopped ? "true" : "false") + ",\"results\":" + res + "}");
 }
 
+// ---- Analog tab ----------------------------------------------------------------
+// Form fields per channel n = 1..8: en<n> (0/1), min<n>, max<n> (sensor value at
+// 4 mA / 20 mA). Saved in flash and used from the next reading on.
+static bool parseNum(String v, float& out) {
+  v.trim();
+  if (!v.length()) return false;
+  char* end = nullptr;
+  out = strtof(v.c_str(), &end);
+  return end && *end == 0;
+}
+
+// Digital tab: which DI / DO are used. Form fields di1..di8, do1..do8 = 1 / 0;
+// a field that is not sent keeps its value.
+static esp_err_t apiDioGet(httpd_req_t* r) {
+  if (!loggedIn(r)) return sendError(r, 401, "Login required");
+  return sendJson(r, 200, dioCfgJson());
+}
+
+static esp_err_t apiDioPost(httpd_req_t* r) {
+  if (!loggedIn(r)) return sendError(r, 401, "Login required");
+  Form f;
+  if (!f.read(r)) return ESP_OK;
+  uint8_t di = 0, dout = 0;
+  for (uint8_t i = 0; i < 8; i++) {
+    String n = String(i + 1);
+    bool e = f.has(("di" + n).c_str()) ? f.arg("di" + n).toInt() != 0 : dioDiEnabled(i);
+    if (e) di |= 1 << i;
+    e = f.has(("do" + n).c_str()) ? f.arg("do" + n).toInt() != 0 : dioDoEnabled(i);
+    if (e) dout |= 1 << i;
+  }
+  const char* err = dioCfgSave(di, dout);
+  if (err) return sendError(r, 500, err);
+  return sendJson(r, 200, "{\"ok\":true}");
+}
+
+static esp_err_t apiAiGet(httpd_req_t* r) {
+  if (!loggedIn(r)) return sendError(r, 401, "Login required");
+  return sendJson(r, 200, aiCfgJson());
+}
+
+static esp_err_t apiAiPost(httpd_req_t* r) {
+  if (!loggedIn(r)) return sendError(r, 401, "Login required");
+  Form f;
+  if (!f.read(r)) return ESP_OK;
+  AiUserCfg c[8];
+  static char msg[64];
+  for (uint8_t i = 0; i < 8; i++) {
+    String n = String(i + 1);
+    c[i] = aiCfgGet(i);                            // a field that is not sent keeps its value
+    if (f.has(("en" + n).c_str())) c[i].en = f.arg("en" + n).toInt() != 0;
+    float v;
+    if (f.has(("min" + n).c_str())) {
+      if (!parseNum(f.arg("min" + n), v)) {
+        if (!c[i].en) continue;
+        snprintf(msg, sizeof(msg), "AI%u: min must be a number", i + 1); return sendError(r, 400, msg);
+      }
+      c[i].min = v;
+    }
+    if (f.has(("max" + n).c_str())) {
+      if (!parseNum(f.arg("max" + n), v)) {
+        if (!c[i].en) continue;
+        snprintf(msg, sizeof(msg), "AI%u: max must be a number", i + 1); return sendError(r, 400, msg);
+      }
+      c[i].max = v;
+    }
+  }
+  const char* err = aiCfgSave(c);
+  if (err) return sendError(r, 400, err);
+  Serial.println(F("[WEB] analog settings saved"));
+  return sendJson(r, 200, "{\"ok\":true}");
+}
+
 // Copy a form field into a settings buffer. Empty password fields keep the old value.
 static void take(const Form& f, const char* name, char* dst, size_t n, bool isSecret) {
   if (!f.has(name)) return;
@@ -400,6 +511,19 @@ static esp_err_t apiSettingsPost(httpd_req_t* r) {
   LinkMode lm;
   String link = f.arg("link");
   if (!linkModeFromString(link.c_str(), lm)) return sendError(r, 400, "Unknown link mode");
+  if (f.has("mqtt_prefix")) {                      // checked before anything is changed
+    String pre = f.arg("mqtt_prefix");
+    pre.trim();
+    const char* err = mqttPrefixError(pre.c_str());
+    if (err) return sendError(r, 400, err);
+  }
+  bool ethStatic = f.has("eth_mode") ? f.arg("eth_mode") == "static" : gSet.ethStatic;
+  if (ethStatic) {                                 // checked before anything is changed
+    String ip = f.arg("eth_ip"), mk = f.arg("eth_mask"), gw = f.arg("eth_gw"), dn = f.arg("eth_dns");
+    ip.trim(); mk.trim(); gw.trim(); dn.trim();
+    const char* err = ethStaticError(ip.c_str(), mk.c_str(), gw.c_str(), dn.c_str());
+    if (err) return sendError(r, 400, err);
+  }
 
   take(f, "wifi_ssid",  gSet.wifiSsid,  sizeof(gSet.wifiSsid),  false);
   take(f, "wifi_pass",  gSet.wifiPass,  sizeof(gSet.wifiPass),  true);
@@ -408,6 +532,12 @@ static esp_err_t apiSettingsPost(httpd_req_t* r) {
   take(f, "mqtt_uri",   gSet.mqttUri,   sizeof(gSet.mqttUri),   false);
   take(f, "mqtt_user",  gSet.mqttUser,  sizeof(gSet.mqttUser),  false);
   take(f, "mqtt_pass",  gSet.mqttPass,  sizeof(gSet.mqttPass),  true);
+  take(f, "mqtt_prefix", gSet.mqttPrefix, sizeof(gSet.mqttPrefix), false);
+  gSet.ethStatic = ethStatic ? 1 : 0;
+  take(f, "eth_ip",     gSet.ethIp,     sizeof(gSet.ethIp),     false);
+  take(f, "eth_mask",   gSet.ethMask,   sizeof(gSet.ethMask),   false);
+  take(f, "eth_gw",     gSet.ethGw,     sizeof(gSet.ethGw),     false);
+  take(f, "eth_dns",    gSet.ethDns,    sizeof(gSet.ethDns),    false);
   take(f, "location",   gSet.location,  sizeof(gSet.location),  false);
   take(f, "name",       gSet.name,      sizeof(gSet.name),      false);
   take(f, "admin_pass", gSet.adminPass, sizeof(gSet.adminPass), true);
@@ -418,6 +548,52 @@ static esp_err_t apiSettingsPost(httpd_req_t* r) {
   restartAt = millis() + 3000;
   restartPending = true;                           // webconfigService() restarts
   return sendJson(r, 200, "{\"ok\":true,\"restart_ms\":3000}");
+}
+
+// ----------------------------------------------------------------------------
+//  Firmware update (OTA) from the Settings page
+//
+//  The page sends firmware.bin as the raw request body. It is written into the
+//  other firmware slot (default_8MB.csv: app0 / app1) while the running
+//  firmware keeps working. Only when the whole file arrived, is an ESP32-S3
+//  image, carries the Ficus-GW id below and passes the image check, the board
+//  switches to it and restarts. Anything else: aborted, old firmware stays.
+//  Settings (NVS) and the web pages (LittleFS) are not touched.
+// ----------------------------------------------------------------------------
+// The update itself is in ota.cpp; here only login, answer and restart.
+static bool otaBusy = false;
+
+static esp_err_t apiOtaGet(httpd_req_t* r) {
+  if (!loggedIn(r)) return sendError(r, 401, "Login required");
+  const esp_partition_t* run  = esp_ota_get_running_partition();
+  const esp_partition_t* next = esp_ota_get_next_update_partition(nullptr);
+  String j = "{\"version\":\"" FW_VERSION "\",\"running\":\"";
+  j += run ? run->label : "?";
+  j += "\",\"id\":\"";
+  j += otaFirmwareId();
+  j += "\",\"max\":";
+  j += String(next ? (unsigned long)next->size : 0UL);
+  j += "}";
+  return sendJson(r, 200, j);
+}
+
+static esp_err_t apiOtaPost(httpd_req_t* r) {
+  if (!loggedIn(r)) return sendError(r, 401, "Login required");
+  if (otaBusy)      return sendError(r, 409, "An update is already running");
+  otaBusy = true;
+  char version[32];
+  int code = 200;
+  statusLedOta(true);                              // LED1 / LED2 alternate while it runs
+  const char* err = otaReceive(r, code, version, sizeof(version));
+  otaBusy = false;
+  if (err) { statusLedOta(false); return sendError(r, code, err); }   // old firmware stays
+  // success: keep alternating until the restart
+  restartAt = millis() + 3000;
+  restartPending = true;                           // webconfigService() restarts into it
+  String j = "{\"ok\":true,\"version\":\"";
+  j += jsonEsc(version);
+  j += "\",\"restart_ms\":3000}";
+  return sendJson(r, 200, j);
 }
 
 // ----------------------------------------------------------------------------
@@ -461,6 +637,8 @@ static void route(const char* uri, httpd_method_t method, esp_err_t (*fn)(httpd_
 // ----------------------------------------------------------------------------
 //  Public
 // ----------------------------------------------------------------------------
+bool webconfigFsOk() { return fsOk; }
+
 void webconfigBegin(LinkMode mode) {
   uint8_t mac[6];
   esp_read_mac(mac, ESP_MAC_WIFI_STA);
@@ -485,7 +663,7 @@ void webconfigBegin(LinkMode mode) {
   cfg.core_id          = 0;                  // I/O runs on core 1
   cfg.max_open_sockets = 6;                  // browsers open several at once
   cfg.lru_purge_enable = true;               // close the oldest idle one when full
-  cfg.max_uri_handlers = 16;
+  cfg.max_uri_handlers = 20;                       // 18 used - room for a couple more
   cfg.recv_wait_timeout = 5;
   cfg.send_wait_timeout = 5;
   cfg.uri_match_fn     = httpd_uri_match_wildcard;   // "/*" = every other page
@@ -504,6 +682,12 @@ void webconfigBegin(LinkMode mode) {
   route("/api/modbus",      HTTP_GET,  apiModbusGet);
   route("/api/modbus",      HTTP_POST, apiModbusPost);
   route("/api/modbus/test", HTTP_POST, apiModbusTest);
+  route("/api/ai",          HTTP_GET,  apiAiGet);
+  route("/api/ai",          HTTP_POST, apiAiPost);
+  route("/api/dio",         HTTP_GET,  apiDioGet);
+  route("/api/dio",         HTTP_POST, apiDioPost);
+  route("/api/ota",         HTTP_GET,  apiOtaGet);
+  route("/api/ota",         HTTP_POST, apiOtaPost);
   route("/*",               HTTP_GET,  handlePage);
   httpd_register_err_handler(server, HTTPD_404_NOT_FOUND, notFound);
 

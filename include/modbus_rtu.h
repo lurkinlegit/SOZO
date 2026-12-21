@@ -60,7 +60,7 @@ void     modbusConfigReset();                   // back to the config.h defaults
 const char* modbusCheck(const MbConfig& c);     // nullptr = OK, else a message for the user
 
 // "modbus" array for the payload: [{"id":10,"2008":231.5,...}]. Returns length.
-size_t   modbusJson(char* out, size_t len);
+size_t   modbusJson(char* out, size_t len);   // value / null (no value) / "COM-ERROR" per address
 // Configuration as JSON for the web page
 String   modbusConfigJson();
 // Blocking test read of a (not yet saved) config, for the web page's Test read

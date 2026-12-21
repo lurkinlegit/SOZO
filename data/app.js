@@ -12,6 +12,8 @@
 //   GET  /api/modbus            Modbus line + register groups    (login)
 //   POST /api/modbus            save, used at once (no restart)  (login)
 //   POST /api/modbus/test       read the form's groups once      (login)
+//   GET  /api/ai                analog inputs: enable, min, max  (login)
+//   POST /api/ai                save, used at once (no restart)  (login)
 
 // Where the page runs:
 //  - on the board (http://192.168.4.1)       -> real data from /api/... (login needed)
@@ -22,27 +24,35 @@ const DEMO  = LOCAL;
 const API   = '';
 
 const SAMPLE_STATUS = {
-  link: 'wifi', mqtt: true, ap: 'Ficus-GW-a1678c', fw: '0.2.0-dev',
+  link: 'gsm', mqtt: true, internet: 'ok', inet_age: 42, csq: 18, dbm: -77, ap: 'Ficus-GW-a1678c', fw: '0.2.0-dev', tz: 'IST', tz_s: 19800, faults: ['RTC fault or RTC coin cell empty'],
+  // per channel: count 0..100 (= 4..20 mA), value = sensor reading between min and max (sent to MQTT)
   ai: [
-    { name: 'AI1', value: 50.0,  unit: '%',   lo: 0, hi: 100, status: 'OK' },
-    { name: 'AI2', value: 0,     unit: '%',   lo: 0, hi: 100, status: 'OPEN' },
-    { name: 'AI3', value: 3.43,  unit: 'bar', lo: 0, hi: 10,  status: 'OK' },
-    { name: 'AI4', value: 0, unit: '%', lo: 0, hi: 100, status: 'OPEN' }, { name: 'AI5', value: 0, unit: '%', lo: 0, hi: 100, status: 'OPEN' },
-    { name: 'AI6', value: 0, unit: '%', lo: 0, hi: 100, status: 'OPEN' }, { name: 'AI7', value: 0, unit: '%', lo: 0, hi: 100, status: 'OPEN' },
-    { name: 'AI8', value: 0, unit: '%', lo: 0, hi: 100, status: 'OPEN' }
+    { en: 1, mA: 12.00, count: 50.00, value: 10.00, min: -50, max: 70, status: 'OK' },
+    { en: 1, mA: 0.00,  count: 0,     value: 0,     min: 0,   max: 100, status: 'OPEN' },
+    { en: 1, mA: 8.00,  count: 25.00, value: 2.50,  min: 0,   max: 10,  status: 'OK' },
+    { en: 0, mA: 0, count: 0, value: 0, min: 0, max: 100, status: 'OFF' }, { en: 0, mA: 0, count: 0, value: 0, min: 0, max: 100, status: 'OFF' },
+    { en: 0, mA: 0, count: 0, value: 0, min: 0, max: 100, status: 'OFF' }, { en: 0, mA: 0, count: 0, value: 0, min: 0, max: 100, status: 'OFF' },
+    { en: 0, mA: 0, count: 0, value: 0, min: 0, max: 100, status: 'OFF' }
   ],
+  // per DI / DO: enabled on the Digital tab + live state
+  dio: {
+    di: [{ en: 1, on: 1 }, { en: 1, on: 0 }, { en: 1, on: 0 }, { en: 1, on: 1 },
+         { en: 0, on: 0 }, { en: 0, on: 0 }, { en: 0, on: 0 }, { en: 0, on: 0 }],
+    do: [{ en: 1, on: 1 }, { en: 1, on: 0 }, { en: 1, on: 0 }, { en: 1, on: 0 },
+         { en: 0, on: 0 }, { en: 0, on: 0 }, { en: 0, on: 0 }, { en: 0, on: 0 }]
+  },
   payload: {
     location: 'Pune', name: 'sozo', deviceID: '98c377a1678c', type: 'Ficus-GW',
     timestamp: 1796730038, ip: '192.168.1.44', mac: '98:c3:77:a1:67:8c', imei: '', simnumber: '', sigQ: '',
-    modbus: [{ id: 1, '40100': 240.98, '40102': 240.88, '40104': 240.66, '40114': 0, '40116': 0, '40118': 0, '40134': 0, '40136': null, '40138': 0 }],
-    AI1: 12.0, AI2: 3.95, AI3: 7.49, AI4: 0, AI5: 0, AI6: 0, AI7: 0, AI8: 0,
-    DI1: 1, DI2: 0, DI3: 0, DI4: 0, DI5: 0, DI6: 0, DI7: 0, DI8: 0,
-    DO1: 1, DO2: 0, DO3: 0, DO4: 0, DO5: 0, DO6: 0, DO7: 0, DO8: 0
+    modbus: [{ id: 1, '40100': 240.98, '40102': 240.88, '40104': 240.66, '40136': null, '40138': 'COM-ERROR' }],
+    AI1: 10.00, AI3: 2.50, DI1: 1, DI2: 0, DI3: 0, DI4: 1, DO1: 1, DO2: 0, DO3: 0, DO4: 0   // only enabled channels
   }
 };
+const SAMPLE_DIO = { di: [1, 1, 1, 1, 0, 0, 0, 0], do: [1, 1, 1, 1, 0, 0, 0, 0] };
 const SAMPLE_SETTINGS = {
   link: 'eth', wifi_ssid: 'office-wifi', apn: 'airteliot.com', mqtt_uri: 'mqtt://broker:1883',
-  mqtt_user: 'user', location: 'Pune', name: 'sozo'
+  mqtt_user: 'user', mqtt_prefix: 'Org_sozo', location: 'Pune', name: 'sozo',
+  eth_mode: 'dhcp', eth_ip: '', eth_mask: '255.255.255.0', eth_gw: '', eth_dns: ''
 };
 const SAMPLE_MODBUS = {
   baud: 9600, data_bits: 8, parity: 'N', stop_bits: 1, poll_ms: 2000, timeout_ms: 300, max_groups: 8, max_addr: 32,
@@ -51,6 +61,11 @@ const SAMPLE_MODBUS = {
     { id: 1, type: 1, data_type: 1, word_order: 0, plc: 1, mf: 1, addr: '10003-10005' }
   ]
 };
+
+const SAMPLE_AI = { ch: [
+  { en: 1, min: -50, max: 70 }, { en: 1, min: 0, max: 100 }, { en: 1, min: 0, max: 10 }, { en: 0, min: 0, max: 100 },
+  { en: 0, min: 0, max: 100 }, { en: 0, min: 0, max: 100 }, { en: 0, min: 0, max: 100 }, { en: 0, min: 0, max: 100 }
+] };
 
 const SAMPLE_WIFI = [
   { ssid: 'office-wifi', rssi: -48, secure: true },
@@ -64,7 +79,7 @@ const $ = id => document.getElementById(id);
 const page = () => location.pathname.split('/').pop() || 'index.html';
 
 // Only our own pages are allowed as a return address after login
-const PAGES = ['index.html', 'settings.html', 'modbus.html'];
+const PAGES = ['index.html', 'settings.html', 'analog.html', 'digital.html', 'modbus.html'];
 function nextPage(fallback) {
   const n = new URLSearchParams(location.search).get('next');
   return PAGES.includes(n) ? n : fallback;
@@ -95,7 +110,18 @@ async function api(path, opts = {}) {
 const kv  = (k, v) => `<div>${k}: <b>${v}</b></div>`;
 const esc = v => String(v).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const LINKS = { eth: 'Ethernet', wifi: 'WiFi', gsm: 'GSM' };
-const fmtScaled = v => Math.abs(v) >= 100 ? v.toFixed(0) : Math.abs(v) >= 10 ? v.toFixed(1) : v.toFixed(2);
+
+// Signal strength (GSM / WiFi) from CSQ 0..31 (99 = unknown): 4 bars + words.
+// CSQ >= 20 excellent, 15-19 good, 10-14 fair, 2-9 weak, 0-1 no signal (usual GSM bands).
+function signalHtml(link, csq, dbm) {
+  if (link === 'eth' || csq === undefined) return '';
+  if (csq === 99 || csq < 0) return '<span class="muted">no signal / unknown</span>';
+  const [n, word, cls] = csq >= 20 ? [4, 'Excellent', 'ok'] : csq >= 15 ? [3, 'Good', 'ok'] :
+                         csq >= 10 ? [2, 'Fair', 'warn'] : csq >= 2 ? [1, 'Weak', 'bad'] : [0, 'No signal', 'bad'];
+  let bars = '';
+  for (let i = 1; i <= 4; i++) bars += `<i class="${i <= n ? 'on ' + cls : ''}" style="height:${3 + i * 3}px"></i>`;
+  return `<span class="sigbars">${bars}</span> <b>${word}</b> <span class="muted">${dbm} dBm · CSQ ${csq}</span>`;
+}
 
 function logoutButton() {
   const lo = $('logout');
@@ -122,36 +148,50 @@ async function initStatus() {
       kv('IP', p.ip || '-') +
       kv('MAC', p.mac) +
       `<div>MQTT: ${d.mqtt ? '<span class="tag ok">connected</span>' : '<span class="tag bad">not connected</span>'}</div>` +
+      // internet check (older firmware sends no "internet": row left out)
+      (d.internet === undefined ? '' :
+        `<div title="${d.inet_age ? 'checked ' + d.inet_age + ' s ago' : ''}">Internet: ` +
+        (d.internet === 'ok'   ? '<span class="tag ok">established</span>' :
+         d.internet === 'down' ? '<span class="tag bad">not present</span>' : '<span class="muted">checking…</span>') + '</div>') +
+      (signalHtml(d.link, d.csq, d.dbm) ? `<div>Signal: ${signalHtml(d.link, d.csq, d.dbm)}</div>` : '') +
       kv('Firmware', esc(d.fw)) +
+      // board faults (LED2) - older firmware sends no "faults": row left out
+      (d.faults === undefined ? '' :
+        '<div class="faults">Faults: ' + (d.faults.length
+          ? d.faults.map(f => `<span class="tag bad">${esc(f)}</span>`).join(' ')
+          : '<span class="tag ok">none</span>') + '</div>') +
       kv('Time (UTC)', p.timestamp ? new Date(p.timestamp * 1000).toISOString().replace('T', ' ').slice(0, 19) : 'not set');
 
-    // Each channel: mA (what MQTT sends), a bar, and the scaled value from config.h
-    // (AI_CFG: e.g. 4 mA = 0, 20 mA = 100 %). d.ai is missing on older firmware.
+    // Each channel: mA, a bar (0..100 % of 4..20 mA) and the sensor value between
+    // min and max from the Analog tab (what MQTT sends). The % is in the tooltip.
     let ai = '';
     for (let i = 1; i <= 8; i++) {
-      const mA = Number(p['AI' + i]) || 0;
-      const sc = d.ai && d.ai[i - 1];
-      let w, c = '', right = '';
-      if (sc) {
-        const span = (sc.hi - sc.lo) || 1;
-        w = Math.max(0, Math.min(100, (sc.value - sc.lo) / span * 100));
-        if (sc.status === 'OPEN') { c = 'low'; right = '<span class="tag bad">wire break</span>'; }
-        else if (sc.status === 'OVER') { c = 'high'; right = '<span class="tag bad">over range</span>'; }
-        else if (sc.status === 'OFF') { c = 'low'; right = '<span class="muted">off</span>'; }
-        else right = `<b>${fmtScaled(sc.value)}</b> ${esc(sc.unit)}`;
-      } else {
-        w = Math.max(0, Math.min(100, mA / 20 * 100));
-        c = mA < 3.8 ? 'low' : mA > 20.5 ? 'high' : '';
-      }
-      ai += `<div class="r"><span>AI${i}: <b>${mA.toFixed(2)} mA</b></span>` +
-            `<div class="bar"><i class="${c}" style="width:${w}%"></i></div><span class="sv">${right}</span></div>`;
+      // older firmware sends no "en" / "count" / "mA": fall back to the payload value
+      const raw = (d.ai && d.ai[i - 1]) || {};
+      const a = { en: raw.en === undefined ? 1 : raw.en, status: raw.status || 'OPEN',
+                  mA: Number(raw.mA) || 0, count: Number(raw.count !== undefined ? raw.count : p['AI' + i]) || 0,
+                  value: Number(raw.value !== undefined ? raw.value : p['AI' + i]) || 0, min: raw.min, max: raw.max };
+      let c = '', right;
+      if (!a.en || a.status === 'OFF') { c = 'low'; right = '<span class="muted">off</span>'; }
+      else if (a.status === 'OPEN') { c = 'low'; right = '<span class="tag bad">wire break</span>'; }
+      else if (a.status === 'OVER') { c = 'high'; right = '<span class="tag bad">over range</span>'; }
+      else right = `<b>${a.value.toFixed(2)}</b>`;
+      const tip = a.en ? `title="${a.count.toFixed(2)} % of 4-20 mA (range ${a.min} to ${a.max})"` : '';
+      ai += `<div class="r" ${tip}><span>AI${i}: <b>${a.en ? a.mA.toFixed(2) + ' mA' : '-'}</b></span>` +
+            `<div class="bar"><i class="${c}" style="width:${a.en ? a.count : 0}%"></i></div><span class="sv">${right}</span></div>`;
     }
     $('ai').innerHTML = ai;
 
+    // DI / DO: enabled ones show their state, switched-off ones (Digital tab) are greyed.
+    // Older firmware sends no "dio": then every channel counts as enabled.
     let di = '', dout = '';
     for (let i = 1; i <= 8; i++) {
-      di   += `<span class="chip ${p['DI' + i] ? 'on' : ''}">DI${i}</span>`;
-      dout += `<span class="sw ${p['DO' + i] ? 'on' : ''}">DO${i}</span>`;
+      const a = (d.dio && d.dio.di[i - 1]) || { en: 1, on: p['DI' + i] ? 1 : 0 };
+      const b = (d.dio && d.dio.do[i - 1]) || { en: 1, on: p['DO' + i] ? 1 : 0 };
+      di   += a.en ? `<span class="chip ${a.on ? 'on' : ''}">DI${i}</span>`
+                   : `<span class="chip dis" title="switched off on the Digital tab">DI${i}</span>`;
+      dout += b.en ? `<span class="sw ${b.on ? 'on' : ''}">DO${i}</span>`
+                   : `<span class="sw dis" title="switched off on the Digital tab">DO${i}</span>`;
     }
     $('di').innerHTML = di;
     $('do').innerHTML = dout;
@@ -160,7 +200,8 @@ async function initStatus() {
     (p.modbus || []).forEach(dev => {
       m += `<div style="grid-column:1/-1">Slave ID: <b>${dev.id}</b></div>`;
       for (const k in dev) if (k !== 'id')
-        m += dev[k] === null ? `<div>${k}: <span class="bad">no reply</span></div>` : kv(k, dev[k]);
+        m += dev[k] === null ? `<div>${k}: <span class="muted">no value</span></div>`
+           : (dev[k] === 'COM-ERROR' || k === 'ERROR') ? `<div>${esc(k)}: <span class="bad">${esc(String(dev[k]))}</span></div>` : kv(k, dev[k]);
     });
     $('mb').innerHTML = m || '<div>No registers set - see the Modbus tab</div>';
   };
@@ -172,6 +213,164 @@ async function initStatus() {
   };
   tick();
   if (!DEMO) setInterval(tick, 3000);
+}
+
+// ---------------------------------------------------------------- analog tab
+// Per input: enable switch, min (sensor value at 4 mA), max (at 20 mA) and the
+// live count 0..100. Saved with POST /api/ai, used at once (no restart).
+async function initAnalog() {
+  demoBanner();
+  logoutButton();
+  let cfg;
+  try { cfg = LOCAL ? SAMPLE_AI : await api('/api/ai'); }          // 401 -> login page
+  catch (e) {
+    document.body.classList.remove('loading');
+    if (e.message === 'login required') return;
+    $('rows').innerHTML = '<tr><td colspan="5" class="empty bad">Analog settings not available: ' + esc(e.message) +
+      '.<br>The board runs older firmware - upload the new firmware (Upload), not only the web pages.</td></tr>';
+    $('save').disabled = true;
+    return;
+  }
+  if (!cfg || !Array.isArray(cfg.ch)) cfg = { ch: [] };
+  document.body.classList.remove('loading');
+
+  let rows = '';
+  for (let i = 1; i <= 8; i++) {
+    const c = cfg.ch[i - 1] || { en: 0, min: 0, max: 100 };
+    rows += `<tr id="row${i}" class="${c.en ? '' : 'off'}"><td><b>AI${i}</b></td>` +
+            `<td><label class="toggle"><input type="checkbox" name="en${i}" ${c.en ? 'checked' : ''}><span></span></label></td>` +
+            `<td><input type="number" step="any" name="min${i}" value="${c.min}"></td>` +
+            `<td><input type="number" step="any" name="max${i}" value="${c.max}"></td>` +
+            `<td class="cnt" id="cnt${i}"><span class="muted">-</span></td></tr>`;
+  }
+  $('rows').innerHTML = rows;
+  const f = $('form');
+  for (let i = 1; i <= 8; i++)
+    f.elements['en' + i].onchange = ev => $('row' + i).classList.toggle('off', !ev.target.checked);
+
+  // live value and % (does not touch what is being typed)
+  const tick = async () => {
+    let d;
+    try { d = LOCAL ? SAMPLE_STATUS : await api('/api/status'); }
+    catch (e) { $('upd').textContent = 'Board not reachable - retrying'; return; }
+    for (let i = 1; i <= 8; i++) {
+      const a = d.ai && d.ai[i - 1], el = $('cnt' + i);
+      if (!el) continue;
+      if (!a || !a.en || a.status === 'OFF' || a.count === undefined) el.innerHTML = '<span class="muted">off</span>';
+      else if (a.status === 'OPEN') el.innerHTML = '<span class="tag bad">wire break</span>';
+      else el.innerHTML = `<b>${a.value.toFixed(2)}</b><small>${a.count.toFixed(2)} % · ${a.mA.toFixed(2)} mA` +
+                          `${a.status === 'OVER' ? ' · over range' : ''}</small>`;
+    }
+    $('upd').textContent = 'Values updated ' + new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  };
+  tick();
+  if (!LOCAL) setInterval(tick, 3000);
+
+  f.onsubmit = async ev => {
+    ev.preventDefault();
+    const body = new URLSearchParams();
+    for (let i = 1; i <= 8; i++) {
+      const en = f.elements['en' + i].checked, lo = f.elements['min' + i].value.trim(), hi = f.elements['max' + i].value.trim();
+      if (en) {
+        if (lo === '' || hi === '' || isNaN(Number(lo)) || isNaN(Number(hi))) {
+          $('msg').innerHTML = `<span class="bad">AI${i}: enter a number for min and max</span>`; return;
+        }
+        if (Number(lo) === Number(hi)) { $('msg').innerHTML = `<span class="bad">AI${i}: min and max must be different</span>`; return; }
+      }
+      body.append('en' + i, en ? '1' : '0');
+      body.append('min' + i, lo);
+      body.append('max' + i, hi);
+    }
+    if (LOCAL) { $('msg').innerHTML = '<span class="ok">Preview only - nothing saved</span>'; return; }
+    $('save').disabled = true;
+    $('msg').textContent = 'Saving...';
+    try {
+      await api('/api/ai', { method: 'POST', body });
+      $('msg').innerHTML = '<span class="ok">Saved. Used from the next reading on - no restart needed.</span>';
+      tick();
+    } catch (e) {
+      $('msg').innerHTML = '<span class="bad">Not saved: ' + esc(e.message) + '</span>';
+    }
+    $('save').disabled = false;
+  };
+}
+
+// ---------------------------------------------------------------- digital tab
+// Per DI / DO: enable switch + live state. Saved with POST /api/dio (di1..8, do1..8),
+// used at once (no restart).
+async function initDigital() {
+  demoBanner();
+  logoutButton();
+  let cfg;
+  try { cfg = LOCAL ? SAMPLE_DIO : await api('/api/dio'); }         // 401 -> login page
+  catch (e) {
+    document.body.classList.remove('loading');
+    if (e.message === 'login required') return;
+    $('di_rows').innerHTML = '<tr><td colspan="3" class="empty bad">Digital settings not available: ' + esc(e.message) +
+      '.<br>The board runs older firmware - upload the new firmware (Upload), not only the web pages.</td></tr>';
+    $('save').disabled = true;
+    return;
+  }
+  if (!cfg || !Array.isArray(cfg.di) || !Array.isArray(cfg.do)) cfg = { di: [], do: [] };
+  document.body.classList.remove('loading');
+
+  const rows = (kind, label, en) => {
+    let h = '';
+    for (let i = 1; i <= 8; i++) {
+      const on = en[i - 1] === undefined ? 1 : en[i - 1];
+      h += `<tr id="${kind}row${i}" class="${on ? '' : 'off'}"><td><b>${label}${i}</b></td>` +
+           `<td><label class="toggle"><input type="checkbox" name="${kind}${i}" ${on ? 'checked' : ''}><span></span></label></td>` +
+           `<td id="${kind}st${i}"><span class="muted">-</span></td></tr>`;
+    }
+    return h;
+  };
+  $('di_rows').innerHTML = rows('di', 'DI', cfg.di);
+  $('do_rows').innerHTML = rows('do', 'DO', cfg.do);
+  const f = $('form');
+  for (const k of ['di', 'do'])
+    for (let i = 1; i <= 8; i++)
+      f.elements[k + i].onchange = ev => { $(k + 'row' + i).classList.toggle('off', !ev.target.checked); tick(); };
+
+  // live state; shown as "not used" while the switch is off (what Status / MQTT will do)
+  let last = null;
+  const show = () => {
+    if (!last || !last.dio) return;
+    for (const k of ['di', 'do'])
+      for (let i = 1; i <= 8; i++) {
+        const c = last.dio[k][i - 1], el = $(k + 'st' + i);
+        if (!el || !c) continue;
+        el.innerHTML = !f.elements[k + i].checked ? '<span class="muted">not used</span>'
+                     : c.on ? '<span class="tag ok">ON</span>' : '<span class="tag">OFF</span>';
+      }
+  };
+  const tick = async () => {
+    if (!last || !LOCAL) {
+      try { last = LOCAL ? SAMPLE_STATUS : await api('/api/status'); }
+      catch (e) { $('upd').textContent = 'Board not reachable - retrying'; return; }
+    }
+    show();
+    $('upd').textContent = 'States updated ' + new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  };
+  tick();
+  if (!LOCAL) setInterval(tick, 3000);
+
+  f.onsubmit = async ev => {
+    ev.preventDefault();
+    const body = new URLSearchParams();
+    for (const k of ['di', 'do'])
+      for (let i = 1; i <= 8; i++) body.append(k + i, f.elements[k + i].checked ? '1' : '0');
+    if (LOCAL) { $('msg').innerHTML = '<span class="ok">Preview only - nothing saved</span>'; return; }
+    $('save').disabled = true;
+    $('msg').textContent = 'Saving...';
+    try {
+      await api('/api/dio', { method: 'POST', body });
+      $('msg').innerHTML = '<span class="ok">Saved. Used from the next message on - no restart needed.</span>';
+      tick();
+    } catch (e) {
+      $('msg').innerHTML = '<span class="bad">Not saved: ' + esc(e.message) + '</span>';
+    }
+    $('save').disabled = false;
+  };
 }
 
 // ---------------------------------------------------------------- login page
@@ -205,6 +404,92 @@ async function initLogin() {
 }
 
 // ---------------------------------------------------------------- settings page
+// dotted IPv4, each part 0-255 (form check; the board checks again)
+const IPV4 = '((25[0-5]|2[0-4]\\d|1?\\d?\\d)\\.){3}(25[0-5]|2[0-4]\\d|1?\\d?\\d)';
+
+// ---------------------------------------------------------------- firmware update (OTA)
+// Sends the chosen .bin as the raw body of POST /api/ota (with upload progress),
+// then waits for the board to come back after its restart and reloads the page.
+async function initOta() {
+  if (!$('ota')) return;
+  try {
+    const o = LOCAL ? { version: '0.4.0-dev', running: 'app0' } : await api('/api/ota');
+    $('fw_ver').textContent = o.version;
+    $('fw_slot').textContent = '(slot ' + o.running + ')';
+  } catch (e) {
+    $('fw_ver').textContent = '-';
+    $('fw_msg').innerHTML = '<span class="bad">This firmware has no update function yet - update it once over USB.</span>';
+    $('fw_file').disabled = true;
+    return;
+  }
+  const file = $('fw_file'), btn = $('fw_btn'), msg = $('fw_msg');
+  const bar = $('fw_bar'), box = $('fw_bar_box');
+  file.onchange = () => {
+    const fl = file.files[0];
+    msg.textContent = '';
+    btn.disabled = !fl;
+    if (fl && !/\.bin$/i.test(fl.name)) { msg.innerHTML = '<span class="bad">Choose the firmware .bin file</span>'; btn.disabled = true; }
+    else if (fl && fl.size < 100 * 1024) { msg.innerHTML = '<span class="bad">File too small to be a firmware</span>'; btn.disabled = true; }
+  };
+  btn.onclick = () => {
+    const fl = file.files[0];
+    if (!fl) return;
+    if (!confirm('Update the firmware with "' + fl.name + '"?\nThe board restarts afterwards. Keep the power on.')) return;
+    if (LOCAL) { msg.innerHTML = '<span class="ok">Preview only - nothing uploaded</span>'; return; }
+    btn.disabled = file.disabled = true;
+    if ($('save')) $('save').disabled = true;
+    box.hidden = false; bar.style.width = '0%';
+    msg.textContent = 'Uploading ...';
+    const x = new XMLHttpRequest();
+    x.open('POST', API + '/api/ota');
+    x.withCredentials = true;
+    x.setRequestHeader('Content-Type', 'application/octet-stream');
+    x.upload.onprogress = ev => {
+      if (!ev.lengthComputable) return;
+      const p = Math.round(ev.loaded * 100 / ev.total);
+      bar.style.width = p + '%';
+      msg.textContent = p < 100 ? 'Uploading ... ' + p + ' %' : 'Checking the firmware ...';
+    };
+    const failed = text => {
+      msg.innerHTML = '<span class="bad">Not updated: ' + esc(text) + '. The board keeps its current firmware.</span>';
+      btn.disabled = file.disabled = false;
+      if ($('save')) $('save').disabled = false;
+      box.hidden = true;
+    };
+    x.onerror = () => failed('connection lost during the upload');
+    x.onload = () => {
+      if (x.status === 401) { go('login.html?next=' + encodeURIComponent(page())); return; }
+      let j = {};
+      try { j = JSON.parse(x.responseText); } catch (e) {}
+      if (x.status !== 200 || !j.ok) { failed(j.error || ('HTTP ' + x.status)); return; }
+      bar.style.width = '100%';
+      msg.innerHTML = '<span class="ok">Firmware ' + esc(j.version) + ' installed - the board is restarting ...</span>';
+      waitForBoard(j.version);
+    };
+    x.send(fl);
+  };
+  // after the restart: poll until the board answers again, then reload
+  const waitForBoard = ver => {
+    const t0 = Date.now();
+    const poll = async () => {
+      try {
+        const r = await fetch(API + '/api/status', { credentials: 'same-origin', cache: 'no-store' });
+        if (r.ok || r.status === 401) {
+          msg.innerHTML = '<span class="ok">Board is back with firmware ' + esc(ver) + ' - reloading ...</span>';
+          setTimeout(() => location.reload(), 1000);
+          return;
+        }
+      } catch (e) {}
+      if (Date.now() - t0 > 90000) {
+        msg.innerHTML = '<span class="bad">The board has not answered for 90 s. Reconnect to its WiFi / network and open this page again.</span>';
+        return;
+      }
+      setTimeout(poll, 3000);
+    };
+    setTimeout(poll, 8000);                                           // restart + boot takes a while
+  };
+}
+
 async function initSettings() {
   demoBanner();
   const f = $('form');
@@ -213,6 +498,17 @@ async function initSettings() {
     for (const k in s) if (f.elements[k]) f.elements[k].value = s[k];
   } catch (e) { return; }
   document.body.classList.remove('loading');                          // show only when allowed
+  initOta();
+
+  // Ethernet: the static fields only while "Static IP" is chosen (and required then)
+  const ethSync = () => {
+    const st = f.elements.eth_mode && f.elements.eth_mode.value === 'static';
+    if ($('eth_static')) $('eth_static').style.display = st ? '' : 'none';
+    for (const k of ['eth_ip', 'eth_mask', 'eth_gw'])
+      if (f.elements[k]) { f.elements[k].required = st; f.elements[k].pattern = st ? IPV4 : '.*'; }
+    if (f.elements.eth_dns) f.elements.eth_dns.pattern = st ? '(' + IPV4 + ')?' : '.*';
+  };
+  if (f.elements.eth_mode) { f.elements.eth_mode.onchange = ethSync; ethSync(); }
 
   // WiFi network dropdown. The scan runs only when asked for (first open of the
   // dropdown, or Scan): it holds the board for ~2 s and briefly takes it off the

@@ -17,3 +17,4 @@ include/secrets.h
 rtos-tasks.diff
 image_*.jpg
 Docs/
+PRODUCTION_ISSUES.md

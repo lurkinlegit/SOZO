@@ -5,14 +5,12 @@
 #define PIN_MODE_BTN        0       // SW2 "BOOT" -> GPIO0 (active LOW)
 #define BTN_DEBOUNCE_MS     30
 #define MODE_APPLY_DELAY_MS 3000    // apply after 3 s without another press
-#define BLINK_SLOW_MS       500     // WIFI pattern
-#define BLINK_FAST_MS       100     // pending (not yet applied)
 
 static Preferences       prefs;
 static LinkModeCallback  cb = nullptr;
 
 static LinkMode  active  = LINK_ETH;    // saved + in use
-static LinkMode  pending = LINK_ETH;    // shown on LEDs while choosing
+static LinkMode  pending = LINK_ETH;    // chosen with the button, not applied yet
 static bool      isPending = false;
 static uint32_t  lastPressMs = 0;
 
@@ -54,9 +52,7 @@ static void commit(LinkMode m) {
 
 void modeSelectBegin(LinkModeCallback onChange) {
   cb = onChange;
-  pinMode(PIN_MODE_BTN, INPUT_PULLUP);
-  pinMode(PIN_LED1, OUTPUT);
-  pinMode(PIN_LED2, OUTPUT);
+  pinMode(PIN_MODE_BTN, INPUT_PULLUP);       // LEDs: netcheck.cpp (fault indication)
 
   prefs.begin("mlp", true);
   uint8_t v = prefs.getUChar("link_mode", (uint8_t)LINK_ETH);
@@ -94,21 +90,6 @@ static void serviceButton(uint32_t now) {
   }
 }
 
-static void serviceLeds(uint32_t now) {
-  LinkMode shown = isPending ? pending : active;
-  uint32_t period = isPending ? BLINK_FAST_MS : BLINK_SLOW_MS;
-  bool phase = ((now / period) & 1) == 0;
-
-  bool led1 = false, led2 = false;
-  switch (shown) {
-    case LINK_ETH:  led1 = isPending ? phase : true;  break;   // steady
-    case LINK_WIFI: led1 = phase;                     break;   // blinking
-    case LINK_GSM:  led2 = isPending ? phase : true;  break;   // steady
-  }
-  digitalWrite(PIN_LED1, led1);
-  digitalWrite(PIN_LED2, led2);
-}
-
 void modeSelectService() {
   uint32_t now = millis();
   serviceButton(now);
@@ -116,5 +97,4 @@ void modeSelectService() {
     if (pending == active) { isPending = false; Serial.println(F("[MODE] unchanged")); }
     else commit(pending);
   }
-  serviceLeds(now);
 }

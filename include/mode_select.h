@@ -6,10 +6,8 @@
 //  The new mode is applied (saved to flash) 3 s after the last press, so you
 //  can step through the modes without each one being started.
 //
-//  LEDs:   ETH  : LED1 steady ON,  LED2 OFF
-//          WIFI : LED1 blinking,   LED2 OFF
-//          GSM  : LED1 OFF,        LED2 steady ON
-//  While a new choice is pending, the pattern blinks fast.
+//  The LEDs no longer show the link mode (they are fault LEDs, netcheck.h).
+//  The chosen mode is printed on the serial monitor and shown on the web page.
 //
 //  NOTE: do not hold BOOT while powering up or pressing RESET (SW1) -
 //        that puts the ESP32 into download mode.

@@ -65,6 +65,13 @@ main{max-width:980px;margin:0 auto;padding:20px}
 .sw::after{content:"";width:16px;height:16px;border-radius:50%;background:#fff;box-shadow:0 0 0 1px var(--line)}
 .sw.on{background:var(--ok);color:#fff;border-color:var(--ok)}
 .sw.on::after{box-shadow:none}
+.sigbars{display:inline-flex;align-items:flex-end;gap:2px;height:15px;vertical-align:-2px}
+.sigbars i{width:4px;background:#d1d5db;border-radius:1px}
+.sigbars i.on.ok{background:var(--ok)}.sigbars i.on.warn{background:#d97706}.sigbars i.on.bad{background:#dc2626}
+.chip.dis,.sw.dis{opacity:.4;border-style:dashed}                       /* switched off on the Digital tab */
+.diotab td{height:44px}
+.diotab th:nth-child(1),.diotab td:nth-child(1){width:30%}
+.diotab th:nth-child(2),.diotab td:nth-child(2){width:30%}
 
 .upd{display:flex;justify-content:flex-end;align-items:center;gap:6px;color:var(--muted);font-size:12px;margin-top:12px}
 
@@ -125,7 +132,7 @@ input::placeholder{color:#9ca3af}
 @keyframes spin{to{transform:rotate(360deg)}}
 
 /* ---------- login ---------- */
-.center{min-height:calc(100vh - 52px);display:flex;align-items:center;justify-content:center;padding:20px}
+.center{min-height:calc(100vh - 52px - 64px);display:flex;align-items:center;justify-content:center;padding:20px}
 .login{width:100%;max-width:380px;padding:28px 26px}
 .login h1{font-size:22px;font-weight:600;text-align:center;margin:0 0 22px}
 .login .field{margin-bottom:14px}
@@ -140,7 +147,7 @@ input::placeholder{color:#9ca3af}
   .tabs{padding:0 8px}
   .kv,.ai,.grid2{grid-template-columns:1fr}
   .grid3{grid-template-columns:1fr 1fr}
-  .rt th:nth-child(4),.rt td:nth-child(4){display:none}     /* phone: hide raw bytes */
+  .rt:not(.aitab) th:nth-child(4),.rt:not(.aitab) td:nth-child(4){display:none}     /* phone: hide raw bytes (Modbus test) */
   .top{gap:8px}
   .top .brand{font-size:15px}
   .btn-ghost{font-size:0;gap:0;padding:7px 9px}      /* phone: log-out icon only */
@@ -148,3 +155,55 @@ input::placeholder{color:#9ca3af}
 
 body.loading main{visibility:hidden;animation:show 0s 4s forwards}   /* hidden until the login check is done */
 @keyframes show{to{visibility:visible}}                              /* never stay blank longer than 4 s */
+/* ---------- Analog tab ---------- */
+.aitab td{vertical-align:middle}
+.aitab input[type=number]{max-width:140px;height:34px}
+.aitab tr.off input[type=number]{opacity:.45}
+.aitab .cnt b{font-size:17px;font-weight:700}
+.aitab .cnt small{display:block;color:var(--muted);font-size:11px;font-weight:400}
+.toggle{position:relative;display:inline-block;width:40px;height:22px;margin:0}
+.toggle input{opacity:0;width:0;height:0}
+.toggle span{position:absolute;inset:0;background:#d1d5db;border-radius:99px;cursor:pointer;transition:background .2s}
+.toggle span::after{content:"";position:absolute;left:3px;top:3px;width:16px;height:16px;border-radius:50%;background:#fff;transition:transform .2s}
+.toggle input:checked + span{background:var(--ok)}
+.toggle input:checked + span::after{transform:translateX(18px)}
+.toggle input:focus-visible + span{box-shadow:0 0 0 3px rgba(29,78,216,.25)}
+.tscroll{overflow-x:auto}
+@media (max-width:600px){
+  .card{padding:14px 12px}
+  .aitab th,.aitab td{padding:6px 4px}
+  .aitab th{font-size:11px}
+  .aitab input[type=number]{max-width:64px;padding:0 6px}
+  .toggle{width:36px}
+  .toggle input:checked + span::after{transform:translateX(14px)}
+}
+
+/* firmware update */
+.otarow{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:10px 0}
+.otarow input[type=file]{flex:1;min-width:200px;font-size:14px}
+.otarow .btn{width:auto}
+.otabar{height:8px;background:#e5e7eb;border-radius:4px;overflow:hidden;margin-top:6px}
+.otabar div{height:100%;width:0;background:var(--accent,#4f46e5);transition:width .2s}
+.fwline{font-size:14px;margin:4px 0 2px}
+
+/* ---------- logos ---------- */
+/* Ficus (product) in the top bar on a white tile - the logo's white "f" needs a light background */
+.top .logo{flex:none;display:inline-flex;align-items:center;background:#fff;border-radius:7px;padding:4px 8px}
+.top .logo img{display:block;height:26px;width:auto}
+.top .brand .logo + span{padding-left:12px;border-left:1px solid #374151}
+.login-logo{display:block;height:56px;width:auto;margin:0 auto 14px}
+/* Sisai (company) at the bottom of every page */
+.foot-brand{display:flex;align-items:center;justify-content:center;flex-wrap:wrap;gap:6px 10px;
+            padding:6px 16px 22px;color:var(--muted);font-size:12px}
+.foot-brand img{height:36px;width:auto}
+.foot-brand .copy{padding-left:10px;border-left:1px solid var(--line)}
+body.loading .foot-brand{visibility:hidden;animation:show 0s 4s forwards}
+@media (max-width:640px){
+  .top .logo{padding:3px 6px}
+  .top .logo img{height:22px}
+  .top .brand .logo + span{padding-left:8px}
+  .foot-brand .copy{flex-basis:100%;text-align:center;border:0;padding:0}
+}
+.top .gw,.top #title{min-width:0;overflow:hidden;text-overflow:ellipsis}
+.kv .faults{grid-column:1/-1}
+.kv .faults .tag{margin:2px 4px 2px 0}
