@@ -34,6 +34,7 @@ void        uplinkPrintStatus();         // serial "mqtt" command
 void        uplinkModemCmd(const char* at);  // serial "at ..." command (GSM only)
 void        uplinkGsmProbe();                // serial "gsmprobe": AT on both pin orders, all bauds
 void        uplinkGsmRaw(bool on);           // serial "gsmraw 1/0": print every line from the modem
+void        uplinkGsmAckTune(uint32_t delayMs, uint8_t qos);  // serial "gsmack <ms> <qos>" (tests)
 void        uplinkPublishAck(const char* json);  // relay-command ACK -> <topic>/cmd/ack (any task)
 
 // Identity / link details used in the telemetry message
@@ -41,9 +42,13 @@ const char* uplinkDeviceId();            // "98c377a1678c"
 const char* uplinkMac();                 // "98:c3:77:a1:67:8c"
 const char* uplinkLinkTag();             // "eth" / "wifi" / "gsm"
 String      uplinkIp();                  // "" until the link has an address
+bool        uplinkHasIp();               // link has an address (GSM: modem data connection up)
+uint32_t    uplinkNetworkTime();         // GSM: mobile network time, Unix s UTC (AT+CCLK?); 0 = unknown / not GSM
+uint32_t    parseCclk(const char* r);    // "+CCLK: \"yy/MM/dd,hh:mm:ss+zz\"" -> Unix s UTC, 0 = not valid
 const char* uplinkImei();                // GSM only, "" otherwise
 const char* uplinkSimId();               // SIM ICCID, GSM only, "" otherwise
 int         uplinkSigQ();                // 0..31, 99 = unknown / not applicable
+int         uplinkSignalDbm();           // GSM (from CSQ) / WiFi RSSI in dBm, 0 = Ethernet / unknown
 const char* uplinkLocation();            // from settings (location)
 const char* uplinkDeviceName();          // from settings (name)
 bool        uplinkMqttConnected();
@@ -53,3 +58,4 @@ const char* uplinkDeviceType();          // from secrets.h (DEVICE_TYPE)
 #define TELEMETRY_MAX     3072           // payload buffer (64 Modbus values fit)
 size_t buildTelemetryJson(char* buf, size_t len, uint32_t seq);
 size_t buildAiScaledJson(char* buf, size_t len);   // web Status page only (main.cpp)
+size_t buildDioJson(char* buf, size_t len);        // web Status + Digital tab (main.cpp)

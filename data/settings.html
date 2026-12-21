@@ -5,13 +5,14 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Ficus-GW · Settings</title>
   <link rel="stylesheet" href="style.css">
+  <link rel="icon" type="image/png" href="favicon.png">
 </head>
 <body class="loading">
   <header class="top">
-    <span class="brand"><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg> Ficus-GW · Settings</span>
+    <span class="brand"><span class="logo"><img src="logo-ficus.png" alt="Ficus" width="72" height="26"></span><span class="gw">Ficus-GW · Settings</span></span>
     <span class="right"><a href="#" id="logout" class="btn-ghost"><svg class="i" viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>Log out</a></span>
   </header>
-  <nav class="tabs"><a href="index.html">Status</a><a href="settings.html" class="active">Settings</a><a href="analog.html">Analog</a><a href="modbus.html">Modbus</a></nav>
+  <nav class="tabs"><a href="index.html">Status</a><a href="settings.html" class="active">Settings</a><a href="analog.html">Analog</a><a href="digital.html">Digital</a><a href="modbus.html">Modbus</a></nav>
   <main>
     <!-- Field "name"s must match the API keys - see README "Web pages and API" -->
     <form id="form">
@@ -41,11 +42,37 @@
         </div>
       </section>
       <section class="card">
+        <h2>Ethernet</h2>
+        <div class="grid2">
+          <div class="field">
+            <label>Address mode</label>
+            <select name="eth_mode" id="eth_mode">
+              <option value="dhcp">Automatic (DHCP)</option>
+              <option value="static">Static IP</option>
+            </select>
+          </div>
+        </div>
+        <div class="grid2" id="eth_static">
+          <div class="field"><label>IP address</label><input name="eth_ip" placeholder="192.168.1.50" inputmode="decimal"></div>
+          <div class="field"><label>Subnet mask</label><input name="eth_mask" placeholder="255.255.255.0" inputmode="decimal"></div>
+          <div class="field"><label>Gateway</label><input name="eth_gw" placeholder="192.168.1.1" inputmode="decimal"></div>
+          <div class="field"><label>DNS server</label><input name="eth_dns" placeholder="8.8.8.8 (empty = gateway)" inputmode="decimal"></div>
+        </div>
+        <small class="hint">Used when Link mode is Ethernet. Use Static IP when the network has no DHCP server - ask the
+          site's IT for a free address, the mask and the gateway. If the board cannot be reached afterwards, connect to
+          its own WiFi network and open 192.168.4.1 to correct it.</small>
+      </section>
+      <section class="card">
         <h2>MQTT Broker</h2>
         <div class="grid2">
           <div class="field"><label>Broker URI</label><input name="mqtt_uri" placeholder="mqtt://host:1883"></div>
           <div class="field"><label>Username</label><input name="mqtt_user"></div>
           <div class="field"><label>Password</label><input name="mqtt_pass" type="password" placeholder="unchanged"></div>
+          <div class="field"><label>Topic prefix</label>
+            <input name="mqtt_prefix" required maxlength="32" pattern="[A-Za-z0-9_.\-]{1,32}"
+                   title="1-32 characters: letters, digits, _ - ." placeholder="Org_sozo">
+            <small class="hint" id="topic_hint">Topic: &lt;prefix&gt;/Ficus-GW/&lt;device ID&gt;. Only change it if the broker allows the new prefix.</small>
+          </div>
         </div>
       </section>
       <section class="card">
@@ -66,7 +93,28 @@
         <div id="msg" class="msg"></div>
       </div>
     </form>
+
+    <!-- Firmware update: separate from the settings form (POST /api/ota, body = the .bin file) -->
+    <section class="card" id="ota">
+      <h2>Firmware update</h2>
+      <div class="fwline">Running firmware: <b id="fw_ver">-</b> <span class="muted" id="fw_slot"></span></div>
+      <div class="otarow">
+        <input type="file" id="fw_file" accept=".bin">
+        <button type="button" id="fw_btn" class="btn" disabled>
+          <svg class="i" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>Upload and update</button>
+      </div>
+      <div class="otabar" id="fw_bar_box" hidden><div id="fw_bar"></div></div>
+      <div id="fw_msg" class="msg"></div>
+      <small class="hint">Choose the firmware file from Sisai (<code>firmware.bin</code>). It is written next to the running
+        firmware and checked (complete, ESP32-S3, Ficus-GW); only then the board restarts into it (about 20 s). If anything is
+        wrong the board keeps the current firmware. Settings, relay states and Modbus setup are kept. Keep the power on
+        during the update.</small>
+    </section>
   </main>
+  <footer class="foot-brand">
+    <span>Powered by</span><img src="logo-sisai.png" alt="Sisai Technologies" width="79" height="36">
+    <span class="copy">© Sisai Technologies Pvt. Ltd.</span>
+  </footer>
   <script src="app.js"></script>
   <script>initSettings();</script>
 </body>

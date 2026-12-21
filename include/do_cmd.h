@@ -53,6 +53,15 @@ struct DoCmdHw {
   uint32_t (*nowUnix)();
   // Send an ACK (JSON text) to <base>/cmd/ack on the active link
   void     (*publishAck)(const char* json);
+  // Relay allowed to be switched from the cloud? ch 0..7 = DO1..DO8 (Digital tab).
+  // nullptr = all allowed. A write touching a disabled relay is refused:
+  // ret 4, Modbus exception 02, nothing is switched.
+  bool     (*doEnabled)(uint8_t ch);
+  // Read the digital inputs: bit n = DI(n+1) ON (debounced). nullptr = no DI.
+  bool     (*readDi)(uint8_t& states);
+  // DI in use? ch 0..7 = DI1..DI8 (Digital tab). nullptr = all. A read reports
+  // a channel switched off on the Digital tab as null (ACK) / 0 (Modbus reply).
+  bool     (*diEnabled)(uint8_t ch);
 };
 
 void doCmdBegin(const DoCmdHw& hw);

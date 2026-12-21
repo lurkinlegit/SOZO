@@ -48,9 +48,14 @@
 #include "webconfig.h"
 #include "do_cmd.h"
 #include "ai_cfg.h"
+#include "dio_cfg.h"
+#include "netcheck.h"
+#include "fault.h"
+#include "status_led.h"
 #include <Preferences.h>
 #include <stdarg.h>
 #include <time.h>
+#include <sys/time.h>
 
 // ----------------------------------------------------------------------------
 //  Data model (shared with the upload code in part 2)
@@ -107,6 +112,8 @@ static uint8_t  diLastRaw  = 0x00;
 static uint8_t  diStableCnt[8] = {0};
 static uint8_t  doShadow   = 0x00;  // expander output register image
 static uint8_t  doSaved    = 0x00;  // relay states last saved in flash, bit n = DO(n+1)
+
+static FaultDebounce diDeb, doDeb;   // fault code 3: DI and DO expander, judged separately
 
 static volatile bool jsonMode = false;
 static uint32_t printMs    = PRINT_MS_DEFAULT;
@@ -165,6 +172,18 @@ static bool rtcRead(char* out /*20*/) {
   return true;
 }
 
+// DS3231 status register (0x0F). Bit 7 = OSF: the oscillator stopped (power
+// lost with an empty coin cell) - the time is not valid until set again.
+static bool rtcStatus(uint8_t& st) {
+  IoLock l;
+  Wire.beginTransmission(RTC_ADDR);
+  Wire.write(0x0F);
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom((int)RTC_ADDR, 1) != 1) return false;
+  st = (uint8_t)Wire.read();
+  return true;
+}
+
 static bool rtcSet(int Y, int M, int D, int h, int m, int s) {
   if (Y < 2000 || Y > 2099 || M < 1 || M > 12 || D < 1 || D > 31 ||
       h < 0 || h > 23 || m < 0 || m > 59 || s < 0 || s > 59) return false;
@@ -196,10 +215,10 @@ static int32_t daysFromCivil(int y, unsigned m, unsigned d) {
   return era * 146097 + (int32_t)doe - 719468;
 }
 
-// RTC time as Unix seconds (UTC) for the telemetry "timestamp".
-// Returns 0 if there is no RTC, its oscillator stopped (OSF) or it was never
-// set (year before 2025). Then the NTP clock is used if it has synced.
-static uint32_t rtcReadEpoch() {
+// RTC time as Unix seconds (UTC), 0 if there is no RTC, its oscillator
+// stopped (OSF) or it was never set (year before 2025). The chip holds local
+// time (RTC_TZ_OFFSET_S, IST), so the offset is taken off here.
+static uint32_t rtcOnlyEpoch() {
   IoLock l;
   if (io.rtcOk) {
     Wire.beginTransmission(RTC_ADDR);
@@ -215,17 +234,68 @@ static uint32_t rtcReadEpoch() {
         int year = 2000 + bcd2dec(r[6]);
         if (year >= 2025) {
           int32_t days = daysFromCivil(year, bcd2dec(r[5] & 0x1F), bcd2dec(r[4] & 0x3F));
-          return (uint32_t)days * 86400UL + bcd2dec(r[2] & 0x3F) * 3600UL
-                 + bcd2dec(r[1] & 0x7F) * 60UL + bcd2dec(r[0] & 0x7F);
+          uint32_t local = (uint32_t)days * 86400UL + bcd2dec(r[2] & 0x3F) * 3600UL
+                           + bcd2dec(r[1] & 0x7F) * 60UL + bcd2dec(r[0] & 0x7F);
+          return local - RTC_TZ_OFFSET_S;
         }
       }
     }
   }
+  return 0;
+}
+
+// Write a Unix time (UTC) into the RTC as local time (IST). `shown` gets the
+// local time written, "YYYY-MM-DD HH:MM:SS".
+static bool rtcSetUtc(uint32_t utc, char* shown /*20*/) {
+  time_t lt = (time_t)utc + RTC_TZ_OFFSET_S;
+  struct tm g;
+  gmtime_r(&lt, &g);
+  snprintf(shown, 20, "%04d-%02d-%02d %02d:%02d:%02d", g.tm_year + 1900, g.tm_mon + 1, g.tm_mday,
+           g.tm_hour, g.tm_min, g.tm_sec);
+  return rtcSet(g.tm_year + 1900, g.tm_mon + 1, g.tm_mday, g.tm_hour, g.tm_min, g.tm_sec);
+}
+
+// Time for the telemetry "timestamp": the RTC, or the NTP clock if the RTC has
+// no valid time. 0 = no time at all yet.
+static uint32_t rtcReadEpoch() {
+  uint32_t r = rtcOnlyEpoch();
+  if (r) return r;
   time_t t = time(nullptr);                           // fallback: NTP clock
   return (t > 1735689600) ? (uint32_t)t : 0;
 }
 
-// Keep the RTC on UTC from internet time (NTP is started by the uplink once
+// After every successful internet check (netcheck.cpp, net task): compare the
+// RTC with internet time and set it when it is off by more than RTC_MAX_DRIFT_S
+// or has no valid time. Ethernet / WiFi: NTP clock; GSM: mobile network time.
+static void verifyRtcFromInternet() {
+  uint32_t net = uplinkNetworkTime();                 // GSM (0 on Ethernet / WiFi)
+  const char* src = "network time";
+  if (!net) {
+    time_t t = time(nullptr);
+    if (t > 1735689600) { net = (uint32_t)t; src = "NTP"; }
+  }
+  if (!net) { Serial.println(F("[RTC] internet time not available yet - RTC not checked")); return; }
+  if (modeSelectGet() == LINK_GSM && time(nullptr) < 1735689600) {
+    struct timeval tv = { (time_t)net, 0 };           // GSM has no NTP: give the system clock the time too
+    settimeofday(&tv, nullptr);
+  }
+  if (!io.rtcOk) return;                              // no RTC fitted / not found
+  uint32_t rtc = rtcOnlyEpoch();
+  long diff = rtc ? (long)rtc - (long)net : 0;
+  if (rtc && labs(diff) <= RTC_MAX_DRIFT_S) {
+    Serial.printf("[RTC] checked against %s: OK (difference %ld s)\n", src, diff);
+    return;
+  }
+  char shown[20];
+  if (rtcSetUtc(net, shown)) {
+    if (rtc) Serial.printf("[RTC] was %+ld s off from %s - set to %s " RTC_TZ_NAME "\n", diff, src, shown);
+    else     Serial.printf("[RTC] had no valid time - set from %s to %s " RTC_TZ_NAME "\n", src, shown);
+  } else {
+    Serial.println(F("[RTC] could not be written (I2C)"));
+  }
+}
+
+// Keep the RTC on IST from internet time (NTP is started by the uplink once
 // the link has an IP). First sync as soon as NTP answers, then every 6 h.
 static void serviceTimeSync() {
   static uint32_t lastCheck = 0, lastSync = 0;
@@ -237,14 +307,80 @@ static void serviceTimeSync() {
 
   time_t t = time(nullptr);
   if (t < 1735689600) return;                         // NTP not answered yet (< 2025)
-  struct tm g;
-  gmtime_r(&t, &g);
-  if (rtcSet(g.tm_year + 1900, g.tm_mon + 1, g.tm_mday, g.tm_hour, g.tm_min, g.tm_sec)) {
+  char shown[20];
+  if (rtcSetUtc((uint32_t)t, shown)) {
     synced = true;
     lastSync = now;
-    Serial.printf("[RTC] set from NTP: %04d-%02d-%02d %02d:%02d:%02d UTC\n",
-                  g.tm_year + 1900, g.tm_mon + 1, g.tm_mday, g.tm_hour, g.tm_min, g.tm_sec);
+    Serial.printf("[RTC] set from NTP: %s " RTC_TZ_NAME "\n", shown);
   }
+}
+
+// ----------------------------------------------------------------------------
+//  Fault code 3 (DI/DO expander) + I2C bus recovery
+// ----------------------------------------------------------------------------
+// A chip that was cut off in the middle of a byte can hold SDA low and block
+// the whole bus (expanders AND RTC). Fix: up to 9 clock pulses until SDA is
+// released, a STOP, then restart the I2C driver. Called with ioMtx held.
+static void i2cRecover() {
+  static uint32_t last = 0;
+  uint32_t now = millis();
+  if (last && now - last < IOEXP_RETRY_MS) return;     // not more often than every 5 s
+  last = now | 1;
+  Wire.end();
+  pinMode(PIN_I2C_SDA, INPUT_PULLUP);
+  pinMode(PIN_I2C_SCL, OUTPUT_OPEN_DRAIN);
+  digitalWrite(PIN_I2C_SCL, HIGH);
+  int pulses = 0;
+  for (; pulses < 9 && digitalRead(PIN_I2C_SDA) == LOW; pulses++) {
+    digitalWrite(PIN_I2C_SCL, LOW);  delayMicroseconds(5);
+    digitalWrite(PIN_I2C_SCL, HIGH); delayMicroseconds(5);
+  }
+  pinMode(PIN_I2C_SDA, OUTPUT_OPEN_DRAIN);              // STOP: SDA low -> high while SCL high
+  digitalWrite(PIN_I2C_SDA, LOW);  delayMicroseconds(5);
+  digitalWrite(PIN_I2C_SCL, HIGH); delayMicroseconds(5);
+  digitalWrite(PIN_I2C_SDA, HIGH); delayMicroseconds(5);
+  Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL, I2C_FREQ_HZ);
+  Serial.printf("[I2C] bus recovery (%d clock pulses)\n", pulses);
+}
+
+// One DI or DO expander access result. The fault is on while either expander
+// has FAULT_IOEXP_RAISE errors in a row, and clears with the next good access.
+static void ioexpReport(FaultDebounce& d, bool bad) {
+  bool was = d.active;
+  d.feed(bad, FAULT_IOEXP_RAISE, 1);
+  if (d.active && !was) i2cRecover();
+  bool on = diDeb.active || doDeb.active;
+  if (on != (bool)((faultRealMask() >> FAULT_IOEXP) & 1)) {
+    faultSet(FAULT_IOEXP, on);
+    Serial.printf("[FAULT] %s %s\n", on ? "RAISED:" : "cleared:", faultText(FAULT_IOEXP));
+  }
+}
+
+// Fault code 4, every RTC_CHECK_MS (loop): RTC not answering, its oscillator
+// stopped (coin cell empty, time lost) or a time before RTC_MIN_YEAR. Clears
+// once the RTC answers with a valid time (set again from internet time / NTP).
+// An RTC that was missing at boot is looked for again here.
+static void serviceRtcCheck() {
+  static uint32_t last = 0;
+  uint32_t now = millis();
+  if (now - last < RTC_CHECK_MS) return;
+  last = now;
+  bool bad;
+  {
+    IoLock l;
+    if (!io.rtcOk && i2cPresent(RTC_ADDR) && rtcRead(io.timestamp)) {
+      io.rtcOk = true;
+      Serial.println(F("[RTC] DS3231 found"));
+    }
+    if (!io.rtcOk) bad = RTC_FITTED;
+    else {
+      uint8_t st = 0;
+      char ts[20];
+      bool ok = rtcStatus(st) && rtcRead(ts);
+      bad = !ok || (st & 0x80) || atoi(ts) < RTC_MIN_YEAR;
+    }
+  }
+  faultObserve(FAULT_RTC, bad);
 }
 
 // ----------------------------------------------------------------------------
@@ -256,7 +392,8 @@ static bool setDO(uint8_t idx /*0..7*/, bool on) {
   uint8_t img = doShadow;
   if (on) img |=  (1 << DO_BIT[idx]);
   else    img &= ~(1 << DO_BIT[idx]);
-  if (!doExp.writeOutputs(img)) return false;
+  if (!doExp.writeOutputs(img)) { ioexpReport(doDeb, true); return false; }
+  ioexpReport(doDeb, false);
   doShadow = img;
   io.doState[idx] = on;
   return true;
@@ -278,13 +415,24 @@ static bool writeDoMask(uint8_t mask, uint8_t values) {
     if ((values >> i) & 1) img |=  (1 << DO_BIT[i]);
     else                   img &= ~(1 << DO_BIT[i]);
   }
-  if (!doExp.writeOutputs(img)) return false;
+  if (!doExp.writeOutputs(img)) { ioexpReport(doDeb, true); return false; }
+  ioexpReport(doDeb, false);
   doShadow = img;
   for (uint8_t i = 0; i < 8; i++) if ((mask >> i) & 1) io.doState[i] = (values >> i) & 1;
   return true;
 }
 
 // Relay states read back from the expander's output register (bit 0 = DO1)
+// Digital inputs for relay-command reads (function 01 / 02 at 0x18..0x1F):
+// the debounced states the I/O task keeps, bit n = DI(n+1).
+static bool readDiStates(uint8_t& states) {
+  const IoSnapshot s = ioCopy();
+  if (!s.diOk) return false;
+  states = 0;
+  for (uint8_t i = 0; i < 8; i++) if (s.di[i]) states |= (1 << i);
+  return true;
+}
+
 static bool readDoStates(uint8_t& states) {
   IoLock l;
   if (!io.doOk) return false;
@@ -293,6 +441,30 @@ static bool readDoStates(uint8_t& states) {
   states = 0;
   for (uint8_t i = 0; i < 8; i++) if ((img >> DO_BIT[i]) & 1) states |= (1 << i);
   return true;
+}
+
+// Relay expander check, every DO_CHECK_MS (I/O task). Reads back the output
+// and direction registers: an expander that lost power for a moment comes back
+// with all pins as inputs = every relay OFF. Then the relays are restored.
+static void serviceDoCheck() {
+  static uint32_t last = 0;
+  uint32_t now = millis();
+  if (now - last < DO_CHECK_MS) return;
+  last = now;
+  IoLock l;
+  if (!io.doOk) { ioexpReport(doDeb, true); return; }  // not found at boot / address conflict
+  uint8_t out, cfg;
+  if (!doExp.readReg(TCA6408::OUTPUT_PORT, out) || !doExp.readReg(TCA6408::CONFIG, cfg)) {
+    ioexpReport(doDeb, true);
+    return;
+  }
+  if (out != doShadow || cfg != 0x00) {
+    Serial.printf("[DO] expander lost its settings (out 0x%02X, dir 0x%02X) - relays restored\n", out, cfg);
+    bool ok = doExp.writeOutputs(doShadow) && doExp.setDirection(0x00);
+    ioexpReport(doDeb, !ok);
+    return;
+  }
+  ioexpReport(doDeb, false);
 }
 
 // ---- Relay state kept over a power cut (DO_RESTORE_AT_BOOT) ----
@@ -345,20 +517,39 @@ static bool readDiLogical(uint8_t& logical) {
   return true;
 }
 
+// DI expander not found at boot: look for it again every IOEXP_RETRY_MS
+// (fault code 3 stays on until it answers). Called with ioMtx held.
+static void diRetry(uint32_t now) {
+  static uint32_t last = 0;
+  ioexpReport(diDeb, true);
+  if (expanderConflict || now - last < IOEXP_RETRY_MS) return;
+  last = now;
+  uint8_t initial = 0;
+  if (!(diExp.present() && diExp.writeReg(TCA6408::POLARITY, 0x00) && diExp.setDirection(0xFF)
+        && readDiLogical(initial))) return;
+  io.diOk = true;
+  diStable = diLastRaw = initial;
+  for (uint8_t i = 0; i < 8; i++) io.di[i] = (initial >> i) & 1;
+  Serial.printf("[DI] TCA6408A @0x%02X : found again - OK\n", diExp.address());
+  ioexpReport(diDeb, false);
+}
+
 static void serviceDigitalInputs(bool force) {
   static uint32_t last = 0;
   uint32_t now = millis();
   if (!force && (now - last) < DI_POLL_MS) return;
   last = now;
   IoLock l;
-  if (!io.diOk) return;
+  if (!io.diOk) { diRetry(now); return; }
 
   uint8_t logical;
   if (!readDiLogical(logical)) {        // reading also clears the INT line
+    ioexpReport(diDeb, true);
     static uint32_t lastErr = 0;
     if (now - lastErr > 2000) { Serial.println(F("[DI] I2C read failed")); lastErr = now; }
     return;
   }
+  ioexpReport(diDeb, false);
 
   for (uint8_t i = 0; i < 8; i++) {
     bool rawBit    = (logical   >> i) & 1;
@@ -390,6 +581,21 @@ static void serviceAnalogInputs() {
   if ((now - last) < AI_SAMPLE_MS) return;
   last = now;
   IoLock l;                                  // ~4 ms for 8 x 16 conversions
+
+  // Fault code 2: is the ADC there? Every channel once, with the MCP3208's
+  // null-bit check. No valid answer, or all 8 channels at full scale (MISO
+  // stuck high), counts as a bad scan. All 8 at 0 is NOT a fault: that is
+  // also what a board with no sensors connected reads.
+  {
+    bool bad = false;
+    uint8_t full = 0;
+    for (uint8_t ch = 0; ch < 8; ch++) {
+      uint16_t v;
+      if (!adc.readChecked(ch, v)) bad = true;
+      if (v >= 4095) full++;
+    }
+    faultObserve(FAULT_ADC, bad || full == 8);
+  }
 
   for (uint8_t ch = 0; ch < 8; ch++) {
     const AiUserCfg c = aiCfgGet(ch);              // enable / min / max from the Analog tab
@@ -463,14 +669,13 @@ static void jadd(char* buf, size_t len, size_t& o, const char* fmt, ...) {
 //    "timestamp":1796730038,"ip":"192.168.1.43","mac":"98:c3:77:a1:67:8c",
 //    "imei":"","simnumber":"","sigQ":"","modbus":[{"id":1,"40100":230.12,...},...],
 //    "AI1":12.00,...,"AI8":0.00,"DI1":0,...,"DI8":0,"DO1":0,...,"DO8":0}
-// Only what is being read is sent (config.h PAYLOAD_SKIP_*, all on by default):
-//   AIn only with a sensor connected, DIn / DOn only when ON (1). A missing key
-//   means: no sensor / OFF. Modbus: all configured addresses (value / null /
-//   "COM-ERROR"), key left out when none configured. Example with AI1, AI3, AI6
-//   and DO1 active and no Modbus configured:
-//   {...,"sigQ":"","AI1":11.13,"AI3":53.13,"AI6":93.13,"DO1":1}
-// AIn = count 0..100 (4..20 mA; min/max on the Analog tab only change the web
-// page value). DIn / DOn = 0 or 1. timestamp = Unix seconds, UTC,
+// Only what is being read is sent: AIn only when enabled with a sensor connected,
+//   DIn / DOn only when enabled on the Digital tab (then always, as 0 or 1). A
+//   missing key means: no sensor / not used. Modbus: all configured addresses
+//   (value / null / "COM-ERROR"), key left out when none configured. Example with
+//   AI1 and AI3 active, DI1-2 and DO1 enabled, no Modbus configured:
+//   {...,"sigQ":"","AI1":11.13,"AI3":53.13,"DI1":0,"DI2":1,"DO1":1}
+// AIn = sensor value between min and max (Analog tab). DIn / DOn = 0 or 1. timestamp = Unix seconds, UTC,
 // from the RTC (0 = time not set yet). imei / simnumber are read from the modem
 // in GSM mode, "" otherwise. sigQ is a placeholder. modbus = the addresses set
 // on the web page's Modbus tab, keyed by address, null when not read.
@@ -485,10 +690,14 @@ size_t buildTelemetryJson(char* buf, size_t len, uint32_t seq) {
        uplinkLocation(), uplinkDeviceName(), uplinkDeviceId(), uplinkDeviceType(),
        (unsigned long)rtcReadEpoch(), uplinkIp().c_str(), uplinkMac(),
        uplinkImei(), uplinkSimId());
+  // "fault": the fault register (fault.h), 0 = no fault. Bits 0..3 = LED2 codes
+  // 1..4 (RS485, ADC, DI/DO expander, RTC), 8..10 = system faults.
+  if (PAYLOAD_FAULT) jadd(buf, len, o, ",\"fault\":%lu", (unsigned long)faultMask());
   // modbus: [{"id":10,"2008":231.5,"2026":null,"2042":"COM-ERROR"}] - one object
   // per slave ID, every address configured on the Modbus page: value, null (device
-  // answered, register has no value) or "COM-ERROR" (could not be read). Left out
-  // only when no Modbus is configured.
+  // answered, register has no value) or "COM-ERROR" (could not be read). When no
+  // address of a slave ID can be read: {"id":10,"ERROR":"RS485, COM-ERROR"} instead.
+  // Left out only when no Modbus is configured.
   if (o < len) {
     size_t start = o;
     jadd(buf, len, o, ",\"modbus\":");
@@ -496,22 +705,41 @@ size_t buildTelemetryJson(char* buf, size_t len, uint32_t seq) {
     if (o >= len) o = len - 1;
     if (!strcmp(buf + start, ",\"modbus\":[]")) { o = start; buf[o] = 0; }
   }
-  // Leave out what is not being read (config.h PAYLOAD_SKIP_*): an AI with no
-  // sensor, a DI / DO that is OFF. The back-end treats a missing key as such.
+  // Leave out what is not being read: an AI with no sensor or switched off, a DI /
+  // DO switched off on the Digital tab. Enabled DI / DO are sent as 0 or 1
+  // (config.h PAYLOAD_SKIP_OFF_* = 1 would leave out the OFF ones as before).
   for (uint8_t i = 0; i < 8; i++) {
     bool noSensor = io.ai[i].status == AI_OPEN || io.ai[i].status == AI_OFF;
     if (PAYLOAD_SKIP_OPEN_AI && noSensor) continue;
     jadd(buf, len, o, ",\"AI%u\":%.2f", i + 1, io.ai[i].value);   // sensor value, min..max
   }
   for (uint8_t i = 0; i < 8; i++) {
+    if (!dioDiEnabled(i)) continue;
     if (PAYLOAD_SKIP_OFF_DI && !io.di[i]) continue;
     jadd(buf, len, o, ",\"DI%u\":%u", i + 1, io.di[i] ? 1 : 0);
   }
   for (uint8_t i = 0; i < 8; i++) {
+    if (!dioDoEnabled(i)) continue;
     if (PAYLOAD_SKIP_OFF_DO && !io.doState[i]) continue;
     jadd(buf, len, o, ",\"DO%u\":%u", i + 1, io.doState[i] ? 1 : 0);
   }
   jadd(buf, len, o, "}");
+  return o;
+}
+
+// Digital channels for the web pages (Status + Digital tab), all 8 of each:
+//   {"di":[{"en":1,"on":0},...],"do":[{"en":1,"on":1},...]}
+// "on" is the live state, also for a channel that is switched off on the Digital tab.
+size_t buildDioJson(char* buf, size_t len) {
+  const IoSnapshot io = ioCopy();
+  size_t o = 0;
+  jadd(buf, len, o, "{\"di\":[");
+  for (uint8_t i = 0; i < 8; i++)
+    jadd(buf, len, o, "%s{\"en\":%u,\"on\":%u}", i ? "," : "", dioDiEnabled(i) ? 1 : 0, io.di[i] ? 1 : 0);
+  jadd(buf, len, o, "],\"do\":[");
+  for (uint8_t i = 0; i < 8; i++)
+    jadd(buf, len, o, "%s{\"en\":%u,\"on\":%u}", i ? "," : "", dioDoEnabled(i) ? 1 : 0, io.doState[i] ? 1 : 0);
+  jadd(buf, len, o, "]}");
   return o;
 }
 
@@ -571,18 +799,23 @@ static void printHelp() {
     "  crc <hex>             append the Modbus CRC, e.g. crc 01 05 00 12 FF 00\n"
     "  reset                 clear DI pulse counters\n"
     "  scan                  I2C bus scan\n"
-    "  time                  read RTC\n"
-    "  settime YYYY-MM-DD HH:MM:SS   set RTC in UTC (IST - 5:30)\n"
+    "  time                  read RTC (IST)\n"
+    "  settime YYYY-MM-DD HH:MM:SS   set RTC in IST (local time)\n"
     "  mode                  show link mode\n"
     "  mode <eth|wifi|gsm>   set link mode (same as BOOT button, restarts)\n"
     "  mqtt                  show link / MQTT status\n"
     "  at <command>          send an AT command to the GSM modem (GSM mode)\n"
     "  gsmprobe              find the modem's UART wiring and speed (GSM mode)\n"
     "  gsmraw <0|1>          print every line the GSM modem sends ([RAW] ...)\n"
+    "  gsmack <ms> <qos>     GSM relay ACK: wait ms after the command, QoS 0/1 (test; default 1500 1)\n"
     "  mb                    Modbus settings, readings and errors\n"
     "  mbread <id> <reg> <n> read n registers, e.g. mbread 1 40100 4 (shows all formats)\n"
     "  settings              show stored settings (passwords hidden)\n"
     "  ai                    analog channel settings (enable, min, max - set on the Analog tab)\n"
+    "  dio                   which DI / DO are used (set on the Digital tab)\n"
+    "  net                   internet check: last result, then check again now (LED1)\n"
+    "  fault                 active faults (LED2)\n"
+    "  fault test <1-4|sys|off>  force a fault to check the LED pattern (off = back to normal)\n"
     "  factory               erase stored settings -> secrets.h defaults, restart"));
 }
 
@@ -599,6 +832,7 @@ static void handleCommand(char* line) {
   }
   else if (sscanf(line, "doall %d", &a) == 1) { setAllDO(a != 0); Serial.println(F("OK")); }
   else if (sscanf(line, "gsmraw %d", &a) == 1) uplinkGsmRaw(a != 0);
+  else if (sscanf(line, "gsmack %d %d", &a, &b) == 2) uplinkGsmAckTune((uint32_t)a, (uint8_t)b);
   else if (!strncmp(line, "cmd ", 4)) {
     const char* arg = line + 4;
     while (*arg == ' ') arg++;
@@ -626,7 +860,7 @@ static void handleCommand(char* line) {
   else if (!strcmp(line, "scan"))  i2cScan();
   else if (!strcmp(line, "time")) {
     char t[20];
-    if (rtcRead(t)) Serial.println(t); else Serial.println(F("ERR RTC not found"));
+    if (rtcRead(t)) Serial.printf("%s " RTC_TZ_NAME "\n", t); else Serial.println(F("ERR RTC not found"));
   }
   else if (sscanf(line, "settime %d-%d-%d %d:%d:%d", &Y, &M, &D, &h, &m, &s) == 6) {
     if (rtcSet(Y, M, D, h, m, s)) { { IoLock l; io.rtcOk = true; } Serial.println(F("OK time set")); }
@@ -638,10 +872,24 @@ static void handleCommand(char* line) {
   else if (!strcmp(line, "mb")) modbusPrint();
   else if (!strcmp(line, "settings")) { settingsPrint(); Serial.printf("access point: %s\n", webconfigSsid()); }
   else if (!strcmp(line, "ai")) aiCfgPrint();
+  else if (!strcmp(line, "dio")) dioCfgPrint();
+  else if (!strcmp(line, "fault")) faultPrint();
+  else if (!strncmp(line, "fault test ", 11)) {
+    const char* arg = line + 11;
+    uint32_t m = 0;
+    if (!strcasecmp(arg, "off")) m = 0;
+    else if (!strcasecmp(arg, "sys")) m = 1u << FAULT_RESTARTS;
+    else if (atoi(arg) >= 1 && atoi(arg) <= 4) m = (faultMask() & ~faultRealMask()) | (1u << (atoi(arg) - 1));
+    else { Serial.println(F("ERR use: fault test 1 | 2 | 3 | 4 | sys | off")); return; }
+    faultTest(m);
+    faultPrint();
+  }
+  else if (!strcmp(line, "net")) { netCheckPrint(); netCheckNow(); Serial.println(F("checking again now ...")); }
   else if (!strcmp(line, "factory")) {
     settingsFactoryReset();
     modbusConfigReset();                           // Modbus tab back to config.h defaults
     aiCfgReset();                                  // Analog tab back to config.h defaults
+    dioCfgReset();                                 // Digital tab back to config.h defaults
     doStateClear();                                // relays start OFF after the restart
     Serial.println(F("settings reset to secrets.h defaults - restarting"));
     Serial.flush(); delay(200); ESP.restart();
@@ -781,7 +1029,8 @@ static void ioTask(void*) {
     if (diIntFlag) { diIntFlag = false; intHit = true; }
     serviceDigitalInputs(intHit);
     serviceAnalogInputs();
-    modeSelectService();                   // BOOT button + mode LEDs
+    serviceDoCheck();                      // relay expander read-back (fault code 3)
+    modeSelectService();                   // BOOT button (LEDs: status_led.cpp)
     vTaskDelay(pdMS_TO_TICKS(1));
   }
 }
@@ -800,18 +1049,23 @@ void setup() {
   delay(300);
   Serial.println(F("\n\n=== Mach-Logic-Pro 1.0 | I/O + MQTT uplink | stage 2 dev ==="));
 
-  pinMode(PIN_LED1, OUTPUT);
-  pinMode(PIN_LED2, OUTPUT);
-  digitalWrite(PIN_LED1, LOW);
-  digitalWrite(PIN_LED2, LOW);
+  statusLedBegin();                        // LED task: 1 s lamp test, then faults / internet
+  faultBootBegin();                        // restart reason, crash-loop counter, flash check
 
   settingsLoad();                          // site settings from flash (or secrets.h defaults)
   aiCfgLoad();                             // Analog tab: enable / min / max per channel
+  dioCfgLoad();                            // Digital tab: which DI / DO are used
 
   Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL, I2C_FREQ_HZ);
   i2cScan();
 
   setupExpanders();                        // relays: saved state (or OFF)
+  diDeb.active = !io.diOk;                 // an expander missing at boot = fault code 3 at once
+  doDeb.active = !io.doOk;
+  if (!io.diOk || !io.doOk) {
+    faultSet(FAULT_IOEXP, true);
+    Serial.printf("[FAULT] RAISED: %s\n", faultText(FAULT_IOEXP));
+  }
   setupAdc();
 
   io.rtcOk = i2cPresent(RTC_ADDR) && rtcRead(io.timestamp);
@@ -823,17 +1077,23 @@ void setup() {
   DoCmdHw cmdHw = {};                      // relay commands from the cloud (do_cmd.cpp)
   cmdHw.writeDo    = writeDoMask;
   cmdHw.readDo     = readDoStates;
+  cmdHw.readDi     = readDiStates;          // DI1..DI8 at 0x18..0x1F (read only)
+  cmdHw.diEnabled  = dioDiEnabled;          // DI switched off on the Digital tab -> null in reads
   cmdHw.nowUnix    = rtcReadEpoch;
   cmdHw.publishAck = uplinkPublishAck;
+  cmdHw.doEnabled  = dioDoEnabled;          // Digital tab: disabled relays refuse cloud commands
   doCmdBegin(cmdHw);
   webconfigBegin(modeSelectGet());         // configuration access point + web server task
+  if (!webconfigFsOk()) faultSet(FAULT_STORAGE, true);   // web pages missing (LittleFS)
   uplinkBegin(modeSelectGet());
+  netCheckBegin(modeSelectGet());          // internet check -> LED1 (own task)
+  netCheckOnOk(verifyRtcFromInternet);     // ... and then RTC against internet time
 
   serviceDigitalInputs(true);
 
   xTaskCreatePinnedToCore(ioTask,     "io",     TASK_STACK, nullptr, IO_TASK_PRIO,     nullptr, 1);
   xTaskCreatePinnedToCore(modbusTask, "modbus", TASK_STACK, nullptr, MODBUS_TASK_PRIO, nullptr, 1);
-  Serial.println(F("[RTOS] tasks: io (prio 4), modbus (prio 3), loop (prio 1), web server (prio 2)"));
+  Serial.println(F("[RTOS] tasks: io (prio 4), modbus (prio 3), loop (prio 1), web server (prio 2), net (prio 1), led (prio 1)"));
   Serial.println(F("Type 'help' for commands.\n"));
 }
 
@@ -846,7 +1106,9 @@ void loop() {
   uplinkService();                         // MQTT telemetry, GSM bring-up
   doCmdService();                          // relay commands from the cloud -> ACK
   serviceDoSave();                         // relay states -> flash (kept over a power cut)
-  serviceTimeSync();                       // NTP -> RTC (UTC)
+  serviceTimeSync();                       // NTP -> RTC (IST)
+  serviceRtcCheck();                       // fault code 4
+  faultService(millis());                  // crash-loop fault: forget / clear after a while
   webconfigService();                      // captive-portal DNS, restart after Save
   delay(2);                                // let lower-priority work run
 }

@@ -133,8 +133,26 @@ static void midForAck(const char* raw, bool quoted, char* out, size_t max) {
 }
 
 // ACK published to <base>/cmd/ack: only {"mid":..,"ret":..}
-static void buildAck(char* out, size_t max, const char* mid, CmdRet ret) {
-  snprintf(out, max, "{\"mid\":%s,\"ret\":%u}", mid, (unsigned)ret);
+static void buildAck(char* out, size_t max, const char* mid, CmdRet ret, const char* extra = nullptr) {
+  // extra (read commands only): ,"DO":[...] / ,"DI":[...]
+  snprintf(out, max, "{\"mid\":%s,\"ret\":%u%s}", mid, (unsigned)ret, extra ? extra : "");
+}
+
+// ,"DO":[1,0,null,...] - 8 states, bit n = channel n+1; channels not in use
+// (switched off on the Digital tab, bit clear in "used") are null
+static void addStates(char* out, size_t max, const char* key, uint8_t s, uint8_t used) {
+  size_t n = strlen(out);
+  n += snprintf(out + n, max - n, ",\"%s\":[", key);
+  for (uint8_t i = 0; i < 8 && n < max; i++)
+    n += snprintf(out + n, max - n, "%s%s", i ? "," : "", !((used >> i) & 1) ? "null" : ((s >> i) & 1) ? "1" : "0");
+  if (n < max) snprintf(out + n, max - n, "]");
+}
+
+// Bit n set = channel n+1 in use (Digital tab); all when no callback
+static uint8_t usedMask(bool (*en)(uint8_t)) {
+  uint8_t m = 0;
+  for (uint8_t i = 0; i < 8; i++) if (!en || en(i)) m |= 1 << i;
+  return m;
 }
 
 // Details for the serial log only (not sent): Modbus reply frame and relay states
@@ -179,9 +197,9 @@ static void rememberMid(const char* mid, int8_t ret, const char* ack) {
 }
 
 static void answer(const char* mid, CmdRet ret, const uint8_t* resp, size_t rlen,
-                   bool haveDo, uint8_t doStates) {
+                   bool haveDo, uint8_t doStates, const char* extra = nullptr) {
   char ack[ACK_MAX];
-  buildAck(ack, sizeof(ack), mid, ret);
+  buildAck(ack, sizeof(ack), mid, ret, extra);
   rememberMid(mid, (int8_t)ret, ack);
   if (rlen || haveDo) printDetails(resp, rlen, haveDo, doStates);
   Serial.printf("[CMD] ack %s\n", ack);
@@ -194,7 +212,8 @@ static uint8_t checkFrame(const uint8_t* f, size_t n) {
   uint8_t fc = f[1];
   uint16_t a = (f[2] << 8) | f[3];
   uint16_t v = (n >= 6) ? ((f[4] << 8) | f[5]) : 0;
-  // coil functions: address CMD_DO_COIL_BASE + 0..7 = DO1..DO8
+  // coil functions: address CMD_DO_COIL_BASE + 0..7 = DO1..DO8 (writable),
+  // CMD_DI_COIL_BASE + 0..7 = DI1..DI8 (read only, right after the relays)
   bool coilOk = a >= CMD_DO_COIL_BASE && a <= CMD_DO_COIL_BASE + 7;
   uint16_t o = a - CMD_DO_COIL_BASE;                   // 0..7 when coilOk
   switch (fc) {
@@ -208,10 +227,11 @@ static uint8_t checkFrame(const uint8_t* f, size_t n) {
       if (a < CMD_DO_REG_BASE || a > CMD_DO_REG_BASE + 7) return 2;
       if (v > 1) return 3;
       return 0;
-    case 0x01:                                          // read coils (v = quantity)
+    case 0x01:                                          // read coils           } DO1..8 + DI1..8,
+    case 0x02:                                          // read discrete inputs } 0x10..0x1F, 1..16
       if (n != 8) return 3;
-      if (v < 1 || v > 8) return 3;
-      if (!coilOk || o + v > 8) return 2;
+      if (v < 1 || v > 16) return 3;
+      if (a < CMD_DO_COIL_BASE || (uint32_t)a + v > CMD_DI_COIL_BASE + 8) return 2;
       return 0;
     case 0x0F: {                                        // write multiple coils (v = quantity)
       if (n < 10) return 3;
@@ -328,12 +348,28 @@ void doCmdService() {
   bool haveStates = false;
   CmdRet ret = RET_OK;
 
-  if (fc == 0x01) {                                     // read coils
-    if (!hw.readDo || !(haveStates = hw.readDo(states))) ret = RET_HW;
-    else {
-      resp[0] = f[0]; resp[1] = 0x01; resp[2] = 1;
-      resp[3] = (states >> o) & (uint8_t)((1u << v) - 1);
-      rl = addCrc(resp, 4);
+  if (fc == 0x01 || fc == 0x02) {                       // read DO and / or DI (0x10..0x1F)
+    bool wantDo = o < 8, wantDi = o + v > 8;            // which part the range touches
+    uint8_t di = 0;
+    if (wantDo && (!hw.readDo || !(haveStates = hw.readDo(states)))) ret = RET_HW;
+    if (wantDi && (!hw.readDi || !hw.readDi(di)))                    ret = RET_HW;
+    if (ret == RET_OK) {
+      uint8_t doUsed = usedMask(hw.doEnabled), diUsed = usedMask(hw.diEnabled);
+      uint16_t all  = (uint16_t)(states & doUsed) | ((uint16_t)(di & diUsed) << 8);  // not in use -> 0
+      uint16_t bits = (uint16_t)((all >> o) & ((1UL << v) - 1));
+      uint8_t  nb   = (v + 7) / 8;
+      resp[0] = f[0]; resp[1] = fc; resp[2] = nb;
+      resp[3] = bits & 0xFF;
+      if (nb == 2) resp[4] = bits >> 8;
+      rl = addCrc(resp, 3 + nb);
+      char extra[96] = "";                              // states in the ACK (reads only)
+      if (wantDo) addStates(extra, sizeof(extra), "DO", states, doUsed);
+      if (wantDi) addStates(extra, sizeof(extra), "DI", di, diUsed);
+      char hex[3 * CMD_MAX_FRAME + 1];
+      bytesToHex(f, c.len, hex, sizeof(hex));
+      Serial.printf("[CMD] %s -> read\n", hex);
+      answer(c.mid, ret, resp, rl, haveStates, states, extra);
+      return;
     }
   } else {
     uint8_t mask = 0, values = 0;
@@ -342,6 +378,20 @@ void doCmdService() {
     else {                                              // 0x0F
       mask   = (uint8_t)(((1u << v) - 1) << o);
       values = (uint8_t)(f[7] << o) & mask;
+    }
+    uint8_t blocked = 0;                                // relays switched off on the Digital tab
+    if (hw.doEnabled)
+      for (uint8_t i = 0; i < 8; i++) if (((mask >> i) & 1) && !hw.doEnabled(i)) blocked |= 1 << i;
+    if (blocked) {
+      ret = RET_EXCEPTION;                              // nothing switched, not even the enabled ones
+      rl = exceptionFrame(resp, f[0], fc, 2);           // 02 = illegal data address
+      char hex[3 * CMD_MAX_FRAME + 1];
+      bytesToHex(f, c.len, hex, sizeof(hex));
+      Serial.printf("[CMD] %s -> refused: DO", hex);
+      for (uint8_t i = 0, n = 0; i < 8; i++) if ((blocked >> i) & 1) Serial.printf("%s%u", n++ ? ",DO" : "", i + 1);
+      Serial.println(F(" disabled on the Digital tab"));
+      answer(c.mid, ret, resp, rl, false, 0);
+      return;
     }
     if (!hw.writeDo || !hw.writeDo(mask, values))          ret = RET_HW;
     else if (!hw.readDo || !(haveStates = hw.readDo(states))) ret = RET_HW;

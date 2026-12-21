@@ -370,7 +370,8 @@ All APIs except login need a valid session. Unknown pages redirect to the home p
  cloud UI ◄─ database ◄─ MQTT  <base>/cmd/ack ◄─────────────── {"mid":…,"ret":0…7,…}
 ```
 
-`<base>` = `<MQTT_PREFIX>/<MQTT_GROUP>/<deviceID>`, e.g. `Org_sozo/Ficus-GW/98c377a1678c`.
+`<base>` = `<prefix>/<MQTT_GROUP>/<deviceID>`, e.g. `Org_sozo/Ficus-GW/98c377a1678c`. The prefix is set on the
+Settings page (**Topic prefix**, default `MQTT_PREFIX` from `secrets.h`); the group is fixed (`MQTT_GROUP`).
 
 **Command** (cloud → board, QoS 1, not retained):
 
@@ -475,7 +476,7 @@ web page and saved in flash (NVS namespace `mbcfg`), so a new meter or PLC needs
 ### Topic
 
 ```text
-Org_sozo/                    MQTT_PREFIX  (secrets.h)
+Org_sozo/                    Topic prefix (Settings page; default MQTT_PREFIX in secrets.h)
 └── <MQTT_GROUP>/            MQTT_GROUP   (secrets.h) — agreed value: Ficus-GW
     ├── 98c377a1678c         board 1 — QoS 1, every 10 s (GSM 60 s)
     └── <mac of board 2>     board 2

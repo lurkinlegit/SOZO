@@ -3,6 +3,7 @@
 #include <math.h>
 #include "board_pins.h"
 #include "config.h"
+#include "fault.h"
 #include "settings.h"
 #include "uplink.h"                              // TELEMETRY_MAX
 
@@ -299,6 +300,7 @@ static void buildPoints() {
     }
   }
   idx = 0; state = ST_IDLE; tCycle = millis() - gMb.pollMs;      // start a cycle at once
+  faultSet(FAULT_RS485, false);                   // new setup: judged again from its own polls
 }
 
 static bool loadConfig(MbConfig& c) {
@@ -352,6 +354,20 @@ void modbusBegin() {
                 gMb.dataBits, gMb.parity, gMb.stopBits, gMb.groupCount, ptCount, gMb.pollMs);
 }
 
+// Fault LED code 1: some configured slave ID did not answer ANY of its
+// addresses in the last poll cycle (timeout or bad / garbled reply).
+// A Modbus exception or "not a number" is an answer, so it does not count.
+static bool anyDeviceSilent() {
+  for (uint8_t a = 0; a < ptCount; a++) {
+    uint8_t id = gMb.g[pts[a].g].id;
+    bool silent = true;
+    for (uint8_t q = 0; q < ptCount && silent; q++)
+      if (gMb.g[pts[q].g].id == id && lastErr[q] != 1 && lastErr[q] != 2) silent = false;
+    if (silent) return true;
+  }
+  return false;
+}
+
 void modbusService() {
   if (!MB_ENABLED) return;
   MbLock l;
@@ -384,6 +400,7 @@ void modbusService() {
       lastErr[idx] = (uint8_t)r;
       if (r) errCount++; else okCount++;
       idx = (idx + 1) % ptCount;
+      if (idx == 0) faultObserve(FAULT_RS485, anyDeviceSilent());   // one full poll cycle done
       tStart = now; state = ST_GAP;
       break;
     }
@@ -424,6 +441,16 @@ size_t modbusJson(char* out, size_t len) {
     snprintf(t, sizeof(t), "%s{\"id\":%u", firstObj ? "" : ",", id);
     add(t);
     firstObj = false;
+    // Every address of this slave ID could not be read (timeout / bad reply / not
+    // a number) -> one entry for the whole device instead of one per address:
+    //   {"id":1,"ERROR":"RS485, COM-ERROR"}
+    bool anyPt = false, allCom = true;
+    for (uint8_t q = 0; q < ptCount; q++) {
+      if (gMb.g[pts[q].g].id != id) continue;
+      anyPt = true;
+      if (lastErr[q] == 0 || lastErr[q] == 3 || lastErr[q] == 5) { allCom = false; break; }
+    }
+    if (anyPt && allCom) { add(",\"ERROR\":\"RS485, COM-ERROR\"}"); continue; }
     for (uint8_t q = 0; q < ptCount; q++) {
       const MbPoint& p = pts[q];
       if (gMb.g[p.g].id != id) continue;

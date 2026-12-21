@@ -19,5 +19,6 @@
 #include "mode_select.h"
 
 void        webconfigBegin(LinkMode mode);   // call in setup(), before uplinkBegin()
+bool        webconfigFsOk();                  // web pages (LittleFS) mounted - else storage fault
 void        webconfigService();              // call every loop()
 const char* webconfigSsid();

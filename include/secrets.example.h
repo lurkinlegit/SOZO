@@ -25,7 +25,7 @@
 
 // Topic:  <MQTT_PREFIX>/<MQTT_GROUP>/<deviceID>   (one topic per board)
 // e.g.    Org_sozo/Ficus-GW/98c377a1678c
-#define MQTT_PREFIX    "Org_sozo"
+#define MQTT_PREFIX    "Org_sozo"   // default; can be changed on the Settings page (Topic prefix)
 #define MQTT_GROUP     "Ficus-GW"
 
 // ---- Configuration access point (always on while powered) ----
